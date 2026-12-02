@@ -40,6 +40,11 @@ class NotesResult:
     reference: list[Note]
     performance: list[Note]
     rerecord_reason: str | None = None  # 예: RERECORD_FEW_NOTES
+    # 연주 음원의 프레임별 크로마(12음, 프레임 최댓값=1). 인식이 놓친 음이 실제로 들리는지 확인한다
+    performance_chroma: list[list[float]] = field(default_factory=list)
+    chroma_hop_ms: float = 0.0
+    # 기준 음원에서 소리가 시작한 지점(ms). 음 인식 시작이 어긋나도 타이밍을 공정하게 본다
+    reference_onsets: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -81,4 +86,7 @@ def notes_from_json(data: bytes) -> NotesResult:
         reference=[Note(**n) for n in raw["reference"]],
         performance=[Note(**n) for n in raw["performance"]],
         rerecord_reason=raw.get("rerecord_reason"),
+        performance_chroma=raw.get("performance_chroma", []),
+        chroma_hop_ms=raw.get("chroma_hop_ms", 0.0),
+        reference_onsets=raw.get("reference_onsets", []),
     )

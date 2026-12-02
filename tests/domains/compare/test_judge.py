@@ -28,6 +28,102 @@ def kinds(result: judge.JudgeResult) -> list[tuple[str, int, str | None]]:
 
 
 REF = [note(1000 + i * 500, 60 + i) for i in range(8)]
+HOP_MS = 23.2
+
+
+def chroma_with(pitch: int, at_ms: int, end_ms: int = 10_000) -> list[list[float]]:
+    """at_ms 근처에서만 pitch 음이 들리는 연주 크로마."""
+    frames = [[0.1] * 12 for _ in range(int(end_ms / HOP_MS))]
+    for i in range(int((at_ms - 20) / HOP_MS), int((at_ms + 200) / HOP_MS)):
+        frames[i][pitch % 12] = 1.0
+    return frames
+
+
+def run_with(notes: NotesResult) -> judge.JudgeResult:
+    alignment = AlignmentResult(path=straight(), slope=1.0, is_slow=False)
+    return judge.judge(alignment, notes, SETTINGS)
+
+
+# ---- 인식 오차 보정 (같은 연주가 틀렸다고 나오지 않게) ----
+
+
+def test_snap_moves_late_start_to_onset_before() -> None:
+    notes = [note(2730, 71), note(3000, 69)]
+
+    snapped = judge.snap_to_onsets(notes, [2485, 2995, 3500])
+
+    assert [n.start_ms for n in snapped] == [2485, 2995]
+
+
+def test_snap_keeps_start_without_nearby_onset() -> None:
+    assert judge.snap_to_onsets([note(2000)], [1000, 2600])[0].start_ms == 2000
+
+
+def test_missing_but_heard_in_audio_is_not_missing() -> None:
+    """인식이 놓친 작은 음이라도 연주 소리에 그 음이 있으면 빠진 음이 아니다."""
+    perf = [n for i, n in enumerate(REF) if i != 5]
+    notes = NotesResult(
+        REF,
+        perf,
+        performance_chroma=chroma_with(REF[5].pitch, REF[5].start_ms),
+        chroma_hop_ms=HOP_MS,
+    )
+
+    assert run_with(notes).regions == []
+
+
+def test_missing_and_not_heard_is_missing() -> None:
+    perf = [n for i, n in enumerate(REF) if i != 5]
+    notes = NotesResult(
+        REF,
+        perf,
+        performance_chroma=chroma_with(REF[2].pitch, REF[2].start_ms),
+        chroma_hop_ms=HOP_MS,
+    )
+
+    assert kinds(run_with(notes)) == [("missing_note", REF[5].start_ms, None)]
+
+
+def test_other_note_picked_but_reference_heard_is_not_difference() -> None:
+    """섞인 반주가 대신 인식돼도 기준 음이 소리에 있으면 음 차이가 아니다."""
+    perf = list(REF)
+    perf[4] = note(REF[4].start_ms, REF[4].pitch - 4, confidence=0.9)
+    notes = NotesResult(
+        REF,
+        perf,
+        performance_chroma=chroma_with(REF[4].pitch, REF[4].start_ms),
+        chroma_hop_ms=HOP_MS,
+    )
+
+    assert run_with(notes).regions == []
+
+
+def test_timing_uses_real_onset_before_late_recognized_start() -> None:
+    """기준 음 인식 시작이 늦게 잡혀도, 실제 onset에 맞게 친 연주는 타이밍 차이가 아니다."""
+    ref = list(REF)
+    ref[3] = note(REF[3].start_ms + 230, REF[3].pitch)  # 인식이 230ms 늦게 잡음
+    notes = NotesResult(ref, list(REF), reference_onsets=[REF[3].start_ms])
+
+    assert run_with(notes).regions == []
+
+
+def test_notes_json_round_trip_and_old_format() -> None:
+    """새 필드는 저장·복원되고, 예전 저장 결과(필드 없음)도 읽힌다."""
+    from app.domains.compare.pipeline import contract
+
+    new = NotesResult(REF, REF, None, [[0.5] * 12], HOP_MS, [1000])
+    assert contract.notes_from_json(contract.to_json(new)) == new
+    old = b'{"reference": [], "performance": [], "rerecord_reason": null}'
+    assert contract.notes_from_json(old) == NotesResult([], [])
+
+
+def test_timing_still_caught_when_no_onset_explains_it() -> None:
+    ref = list(REF)
+    ref[3] = note(REF[3].start_ms + 130, REF[3].pitch)
+
+    assert kinds(run_with(NotesResult(ref, list(REF)))) == [
+        ("timing_difference", REF[3].start_ms + 130, None)
+    ]
 
 
 # ---- 입력 검사 ----
