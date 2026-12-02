@@ -214,6 +214,17 @@ def reference_unreliable(ref_notes: Sequence[Note], settings: Settings) -> bool:
     return low / len(ref_notes) >= settings.ai_compare_max_low_confidence_ratio
 
 
+OCTAVE_SHIFTS = (0, 12, 24)  # 분리 음원은 한두 옥타브 위아래로 잘못 인식하는 일이 많다
+
+
+def same_note(a: int, b: int) -> bool:
+    """같은 음으로 본다.
+
+    옥타브만 다른 경우(12·24반음)는 인식 오류일 가능성이 커서 차이로 보지 않는다.
+    """
+    return abs(a - b) in OCTAVE_SHIFTS
+
+
 def _judge_note(
     ref: Note,
     performance: Sequence[Note],
@@ -226,7 +237,7 @@ def _judge_note(
     perf_end = round(mapping(ref.end_ms))
     window = settings.ai_compare_match_window_ms
     nearby = [p for p in performance if abs(p.start_ms - mapped) <= window]
-    same = [p for p in nearby if p.pitch == ref.pitch]
+    same = [p for p in nearby if same_note(p.pitch, ref.pitch)]
     candidates = same or nearby
 
     def issue(kind: RegionType, reason: str | None = None) -> _Issue:
@@ -246,6 +257,9 @@ def _judge_note(
     if (ref.confidence + best.confidence) / 2 < threshold:
         return issue(RegionType.UNAVAILABLE, LOW_CONFIDENCE), True
     if not same:
+        # 음 차이는 틀렸다고 말하는 판정이라 보수적으로 본다: 두 음 모두 확실할 때만
+        if min(ref.confidence, best.confidence) < settings.ai_low_confidence:
+            return issue(RegionType.UNAVAILABLE, LOW_CONFIDENCE), True
         return issue(RegionType.PITCH_DIFFERENCE), True
     expected = line[0] * ref.start_ms + line[1]  # 전체 빠르기만 반영한 예상 위치
     if abs(best.start_ms - expected) > settings.ai_compare_timing_ms:

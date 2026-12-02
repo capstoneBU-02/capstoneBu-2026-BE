@@ -102,10 +102,42 @@ def test_low_confidence_is_unavailable_not_difference() -> None:
     assert kinds(run(ref, perf)) == [("unavailable", REF[4].start_ms, "LOW_CONFIDENCE")]
 
 
-def test_one_low_side_is_judged_by_average() -> None:
-    """한쪽만 낮아도 평균이 기준 이상이면 보류하지 않고 판정한다."""
+def test_one_low_side_timing_is_judged_by_average() -> None:
+    """타이밍은 한쪽만 낮아도 평균이 기준 이상이면 보류하지 않고 판정한다."""
     perf = list(REF)
-    perf[4] = note(REF[4].start_ms, REF[4].pitch + 1, confidence=0.2)  # 평균 0.55
+    perf[4] = note(REF[4].start_ms + 130, REF[4].pitch, confidence=0.2)  # 평균 0.55
+
+    assert kinds(run(REF, perf)) == [("timing_difference", REF[4].start_ms, None)]
+
+
+@pytest.mark.parametrize("perf_confidence", [0.2, 0.35])
+def test_unsure_pitch_difference_is_unavailable(perf_confidence: float) -> None:
+    """음 차이는 두 음 모두 신뢰도 0.4 이상일 때만. 아니면 판단 보류."""
+    perf = list(REF)
+    perf[4] = note(REF[4].start_ms, REF[4].pitch + 1, confidence=perf_confidence)
+
+    assert kinds(run(REF, perf)) == [("unavailable", REF[4].start_ms, "LOW_CONFIDENCE")]
+
+
+@pytest.mark.parametrize("shift", [12, -12, 24])
+def test_octave_difference_is_same_note(shift: int) -> None:
+    """분리 음원의 옥타브 오인식은 음 차이로 보지 않는다."""
+    perf = list(REF)
+    perf[4] = note(REF[4].start_ms, REF[4].pitch + shift, confidence=0.9)
+
+    assert run(REF, perf).regions == []
+
+
+def test_octave_check_keeps_timing_judgement() -> None:
+    perf = list(REF)
+    perf[4] = note(REF[4].start_ms + 130, REF[4].pitch + 12, confidence=0.9)
+
+    assert kinds(run(REF, perf)) == [("timing_difference", REF[4].start_ms, None)]
+
+
+def test_sure_semitone_difference_is_pitch_difference() -> None:
+    perf = list(REF)
+    perf[4] = note(REF[4].start_ms, REF[4].pitch + 1, confidence=0.8)
 
     assert kinds(run(REF, perf)) == [("pitch_difference", REF[4].start_ms, None)]
 
