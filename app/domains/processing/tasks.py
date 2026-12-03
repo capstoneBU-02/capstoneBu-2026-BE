@@ -89,6 +89,16 @@ def _latest_attempt(db: Session, stem_id: int, stage: StemStage) -> StemStageRes
     ).first()
 
 
+def _discard_late_success(result: StemStageResult, job_error_code: str | None) -> None:
+    """실행 중에 작업이 실패·중단 처리돼 반영하지 못한 성공 결과를 실패로 남긴다.
+
+    성공으로 남기면 다시 시도할 때 같은 단계를 'stage done'으로 건너뛰어 마지막 단계라면
+    작업이 queued로 영구히 멈춘다 (#89, QA-BUG-01). 결과 파일 위치는 확인용으로 그대로 둔다.
+    """
+    result.status = StageStatus.FAILED
+    result.error_code = job_error_code or ErrorCode.AI_WORKER_TIMEOUT.code
+
+
 def _skip_reason(db: Session, stem: Stem, stage: StemStage) -> str | None:
     """실행하지 않을 이유. None이면 실행한다.
 
@@ -187,6 +197,8 @@ def run_stage(
         result.output_key = outcome.output_key
         result.model = outcome.model
         if not owns or locked is None:
+            if newest == attempt:
+                _discard_late_success(result, locked.error_code if locked else None)
             logger.warning(
                 "stem %s %s attempt %s: 결과만 기록 (최신 시도 아님)", stem_id, stage, attempt
             )

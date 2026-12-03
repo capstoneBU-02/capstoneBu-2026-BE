@@ -186,6 +186,13 @@ def run_stage(
         result.output_key = outcome.output_key
         result.model = outcome.model
         if not owns or locked is None:
+            if newest == attempt:
+                # 실행 중에 타브가 실패·중단 처리됐다. 성공으로 남기면 다시 시도할 때 이 단계를
+                # 'stage done'으로 건너뛰어 queued로 멈추므로 실패로 남긴다 (#89)
+                result.status = StageStatus.FAILED
+                result.error_code = (
+                    locked.error_code if locked and locked.error_code else None
+                ) or ErrorCode.AI_WORKER_TIMEOUT.code
             logger.warning(
                 "tab %s %s attempt %s: 결과만 기록 (최신 시도 아님)", tab_id, stage, attempt
             )
