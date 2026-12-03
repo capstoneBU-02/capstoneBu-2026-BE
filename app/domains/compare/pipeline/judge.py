@@ -126,12 +126,69 @@ def transcribe_both(ref_path: str, perf_path: str, settings: Settings) -> NotesR
     from app.domains.tab.schemas import PlayingCondition
 
     condition = PlayingCondition()
-    reference = [_to_ms(n) for n in transcribe(ref_path, condition, settings)]
-    performance = [_to_ms(n) for n in transcribe(perf_path, condition, settings)]
+    ref_audio, perf_audio = _load(ref_path), _load(perf_path)
+    ref_onsets = _onsets_ms(ref_audio)
+    reference = snap_to_onsets(
+        [_to_ms(n) for n in transcribe(ref_path, condition, settings)], ref_onsets
+    )
+    performance = snap_to_onsets(
+        [_to_ms(n) for n in transcribe(perf_path, condition, settings)], _onsets_ms(perf_audio)
+    )
     reason = None
     if reference and len(performance) < len(reference) * settings.ai_compare_min_note_ratio:
         reason = RERECORD_FEW_NOTES
-    return NotesResult(reference=reference, performance=performance, rerecord_reason=reason)
+    return NotesResult(
+        reference=reference,
+        performance=performance,
+        rerecord_reason=reason,
+        performance_chroma=_chroma(perf_audio),
+        chroma_hop_ms=HOP / SAMPLE_RATE * 1000,
+        reference_onsets=ref_onsets,
+    )
+
+
+SNAP_BEFORE_MS = 300  # 음 인식은 시작을 늦게 잡는 일이 많다. 이만큼 앞의 실제 onset까지 당긴다
+SNAP_AFTER_MS = 30
+
+
+def snap_to_onsets(notes: Sequence[Note], onsets_ms: Sequence[int]) -> list[Note]:
+    """음 시작을 실제 소리가 시작한 지점(오디오 onset)에 맞춘다.
+
+    양쪽 음원을 따로 인식하면 같은 음도 시작이 수백 ms 어긋날 수 있어, 그대로 비교하면
+    빠진 음·타이밍 차이로 잘못 잡힌다. 음 시작 바로 앞(최대 300ms)의 가장 가까운 onset을 쓴다.
+    """
+    snapped = []
+    for n in notes:
+        near = [
+            o for o in onsets_ms if n.start_ms - SNAP_BEFORE_MS <= o <= n.start_ms + SNAP_AFTER_MS
+        ]
+        start = max(near) if near else n.start_ms
+        snapped.append(Note(start, max(n.end_ms, start + 1), n.pitch, n.confidence))
+    return snapped
+
+
+def _load(path: str) -> Any:
+    import librosa
+
+    signal, _ = librosa.load(path, sr=SAMPLE_RATE, mono=True)
+    return signal
+
+
+def _onsets_ms(signal: Any) -> list[int]:
+    import librosa
+
+    times = librosa.onset.onset_detect(
+        y=signal, sr=SAMPLE_RATE, hop_length=HOP, backtrack=True, units="time"
+    )
+    return [round(t * 1000) for t in times]
+
+
+def _chroma(signal: Any) -> list[list[float]]:
+    """프레임별 12음 에너지 (프레임 최댓값=1). 프레임 × 12."""
+    import librosa
+
+    chroma = librosa.feature.chroma_cqt(y=signal, sr=SAMPLE_RATE, hop_length=HOP)
+    return [[round(float(v), 2) for v in frame] for frame in chroma.T]
 
 
 def _to_ms(note: TabNote) -> Note:
@@ -194,10 +251,19 @@ def judge(alignment: AlignmentResult, notes: NotesResult, settings: Settings) ->
 
     mapping = _PathMap(alignment.path)
     slope, intercept = fit_line(alignment.path)
+    heard = Heard(notes.performance_chroma, notes.chroma_hop_ms)
     issues: list[_Issue] = []
     matched = 0
     for ref in ref_notes:
-        issue, found = _judge_note(ref, notes.performance, mapping, (slope, intercept), settings)
+        issue, found = _judge_note(
+            ref,
+            notes.performance,
+            mapping,
+            (slope, intercept),
+            settings,
+            heard,
+            notes.reference_onsets,
+        )
         matched += found
         if issue is not None:
             issues.append(issue)
@@ -214,19 +280,61 @@ def reference_unreliable(ref_notes: Sequence[Note], settings: Settings) -> bool:
     return low / len(ref_notes) >= settings.ai_compare_max_low_confidence_ratio
 
 
+HEARD_LEVEL = 0.6  # 그 음의 크로마가 프레임 최댓값의 이 비율 이상이면 "들린다"
+HEARD_WINDOW_MS = (-50, 250)  # 정렬한 위치 기준으로 확인할 범위
+
+
+class Heard:
+    """연주 음원 크로마로 어떤 음이 실제로 들리는지 확인한다.
+
+    음 인식이 작은 음을 놓치거나 섞인 반주를 대신 잡아도,
+    그 음이 소리에 있으면 틀렸다고 하지 않는다.
+    크로마가 없으면(이전 결과) 항상 False라 예전 판정과 같다.
+    """
+
+    def __init__(self, chroma: Sequence[Sequence[float]], hop_ms: float) -> None:
+        self.chroma = chroma
+        self.hop_ms = hop_ms
+
+    def __call__(self, pitch: int, at_ms: float) -> bool:
+        if not self.chroma or self.hop_ms <= 0:
+            return False
+        first = max(int((at_ms + HEARD_WINDOW_MS[0]) / self.hop_ms), 0)
+        last = min(int((at_ms + HEARD_WINDOW_MS[1]) / self.hop_ms) + 1, len(self.chroma))
+        return any(self.chroma[i][pitch % 12] >= HEARD_LEVEL for i in range(first, last))
+
+
+OCTAVE_SHIFTS = (0, 12, 24)  # 분리 음원은 한두 옥타브 위아래로 잘못 인식하는 일이 많다
+
+
+def same_note(a: int, b: int) -> bool:
+    """같은 음으로 본다.
+
+    옥타브만 다른 경우(12·24반음)는 인식 오류일 가능성이 커서 차이로 보지 않는다.
+    """
+    return abs(a - b) in OCTAVE_SHIFTS
+
+
 def _judge_note(
     ref: Note,
     performance: Sequence[Note],
     mapping: _PathMap,
     line: tuple[float, float],
     settings: Settings,
+    heard: Heard | None = None,
+    ref_onsets: Sequence[int] = (),
 ) -> tuple[_Issue | None, bool]:
     """기준 음 하나를 판정한다. (구간, 연주에서 짝을 찾았는지)"""
     mapped = mapping(ref.start_ms)
     perf_end = round(mapping(ref.end_ms))
+    # 기준 음의 시작 후보: 인식한 시작 + 바로 앞의 실제 onset (인식이 시작을 늦게 잡는 경우)
+    starts = [ref.start_ms] + [
+        o for o in ref_onsets if ref.start_ms - SNAP_BEFORE_MS <= o <= ref.start_ms + SNAP_AFTER_MS
+    ]
+    targets = [mapping(s) for s in starts]
     window = settings.ai_compare_match_window_ms
-    nearby = [p for p in performance if abs(p.start_ms - mapped) <= window]
-    same = [p for p in nearby if p.pitch == ref.pitch]
+    nearby = [p for p in performance if any(abs(p.start_ms - t) <= window for t in targets)]
+    same = [p for p in nearby if same_note(p.pitch, ref.pitch)]
     candidates = same or nearby
 
     def issue(kind: RegionType, reason: str | None = None) -> _Issue:
@@ -236,19 +344,29 @@ def _judge_note(
     if not UNCLEAR_SLOPE[0] <= slope_here <= UNCLEAR_SLOPE[1]:
         return issue(RegionType.UNAVAILABLE, UNCLEAR_ALIGNMENT), bool(candidates)
     threshold = settings.ai_compare_low_confidence
+    in_audio = heard is not None and heard(ref.pitch, mapped)
     if not candidates:
+        if in_audio:  # 인식은 놓쳤지만 소리에는 그 음이 있다
+            return None, True
         if ref.confidence < threshold:
             return issue(RegionType.UNAVAILABLE, LOW_CONFIDENCE), False
         return issue(RegionType.MISSING_NOTE), False
 
-    best = min(candidates, key=lambda p: abs(p.start_ms - mapped))
+    best = min(candidates, key=lambda p: min(abs(p.start_ms - t) for t in targets))
     # 한쪽만 조금 낮아도 보류가 쏟아지지 않도록 두 음의 평균으로 본다
     if (ref.confidence + best.confidence) / 2 < threshold:
         return issue(RegionType.UNAVAILABLE, LOW_CONFIDENCE), True
     if not same:
+        if in_audio:  # 다른 음(섞인 반주 등)이 잡혔지만 기준 음도 소리에 있다
+            return None, True
+        # 음 차이는 틀렸다고 말하는 판정이라 보수적으로 본다: 두 음 모두 확실할 때만
+        if min(ref.confidence, best.confidence) < settings.ai_low_confidence:
+            return issue(RegionType.UNAVAILABLE, LOW_CONFIDENCE), True
         return issue(RegionType.PITCH_DIFFERENCE), True
-    expected = line[0] * ref.start_ms + line[1]  # 전체 빠르기만 반영한 예상 위치
-    if abs(best.start_ms - expected) > settings.ai_compare_timing_ms:
+    # 전체 빠르기만 반영한 예상 위치와 비교한다. 후보 중 하나라도 맞으면 타이밍 차이가 아니다
+    if all(
+        abs(best.start_ms - (line[0] * s + line[1])) > settings.ai_compare_timing_ms for s in starts
+    ):
         return issue(RegionType.TIMING_DIFFERENCE), True
     return None, True
 
