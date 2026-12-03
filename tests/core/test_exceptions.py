@@ -1,3 +1,4 @@
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -66,3 +67,30 @@ def test_unexpected_exception_hides_detail() -> None:
     assert res.status_code == 500
     assert body["error"]["code"] == "INTERNAL_SERVER_ERROR"
     assert "unexpected" not in res.text
+
+
+def test_app_returns_json_envelope_on_db_error_even_with_app_debug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DB 일시 장애 같은 예상 못 한 오류도 Traceback 대신 표준 봉투로 응답한다 (#91, QA-ENV-02)."""
+    from sqlalchemy.exc import OperationalError
+
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    monkeypatch.setenv("APP_DEBUG", "true")
+    get_settings.cache_clear()
+    try:
+        app = create_app()
+    finally:
+        get_settings.cache_clear()
+
+    @app.get("/db-down")
+    def db_down() -> None:
+        raise OperationalError("SELECT 1", {}, Exception("the database system is in recovery mode"))
+
+    res = TestClient(app, raise_server_exceptions=False).get("/db-down")
+
+    assert res.status_code == 500
+    assert res.json()["error"]["code"] == "INTERNAL_SERVER_ERROR"
+    assert "Traceback" not in res.text and "recovery mode" not in res.text

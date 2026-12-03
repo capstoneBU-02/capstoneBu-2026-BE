@@ -9,7 +9,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_env: str = "local"
-    app_debug: bool = True
     api_prefix: str = "/api/v1"
     cors_origins: str = "http://localhost:3000"
     cookie_secure: bool = False
