@@ -263,3 +263,27 @@ def test_enqueue_pipeline_starts_from_given_stage(monkeypatch: pytest.MonkeyPatc
     tasks.enqueue_pipeline(1, TabStage.RHYTHM)
 
     assert seen == [["tab.quantize", "tab.build_tab"]]
+
+
+def test_late_success_after_stale_does_not_block_retry(
+    db: Session, tab: Tab, session_factory: Callable[[], Session], enqueue: EnqueueSpy
+) -> None:
+    """멈춘 작업으로 실패 처리된 뒤 늦게 끝난 단계가 다시 시도를 막지 않는다 (#89)."""
+    run_stage(tab.id, TabStage.TRANSCRIPTION, ok("n"), session_factory)
+    run_stage(tab.id, TabStage.RHYTHM, ok("r"), session_factory)
+
+    def late(db_: Session, t: Tab, tmp: Path) -> StageOutcome:
+        with session_factory() as other:
+            row = other.get(Tab, t.id)
+            assert row is not None
+            row.status, row.error_code = TabStatus.FAILED, "AI_WORKER_TIMEOUT"
+            other.commit()
+        return StageOutcome(output_key="late", model="m")
+
+    assert not run_stage(tab.id, TabStage.TAB, late, session_factory)
+    assert _results(db, tab.id)[-1] == ("tab", "failed", 1, "AI_WORKER_TIMEOUT")
+
+    service.retry_tab(db, WS, tab.id, enqueue=enqueue)
+    assert run_stage(tab.id, TabStage.TAB, ok("t"), session_factory)
+    assert _reload(db, tab).status == TabStatus.SUCCESS
+    assert _results(db, tab.id)[-1] == ("tab", "success", 2, None)

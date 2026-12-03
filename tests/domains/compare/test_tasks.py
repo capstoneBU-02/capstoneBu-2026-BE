@@ -269,3 +269,33 @@ def test_unreadable_performance_is_invalid_audio(
     c = _reload(db, comparison)
     assert (c.status, c.error_code) == ("failed", "PERFORMANCE_INVALID_AUDIO")
     assert not service.is_retryable(c)
+
+
+def test_late_success_after_stale_does_not_block_retry(
+    db: Session,
+    comparison: Comparison,
+    fake_judge: dict[str, object],
+    session_factory: Callable[[], Session],
+    enqueue: EnqueueSpy,
+) -> None:
+    """멈춘 작업으로 실패 처리된 뒤 늦게 끝난 단계가 다시 시도를 막지 않는다 (#89)."""
+    stages = list(ComparisonStage)
+    for s in stages[:-1]:
+        assert tasks.run_stage(comparison.id, s, tasks._WORK[s], session_factory)
+
+    def late(db_: Session, c: Comparison, tmp: object) -> tasks.StageOutcome:
+        with session_factory() as other:
+            row = other.get(Comparison, c.id)
+            assert row is not None
+            row.status, row.error_code = "failed", "AI_WORKER_TIMEOUT"
+            other.commit()
+        return tasks.StageOutcome(output_key="late")
+
+    assert not tasks.run_stage(comparison.id, stages[-1], late, session_factory)
+    assert _stages(db, comparison.id)[-1] == (stages[-1], "failed")
+
+    service.retry_comparison(db, WS, comparison.id, enqueue=enqueue)
+    last = stages[-1]
+    assert tasks.run_stage(comparison.id, last, tasks._WORK[last], session_factory)
+    assert _reload(db, comparison).status in ("success", "needs_review")
+    assert _stages(db, comparison.id)[-1] == (last, "success")

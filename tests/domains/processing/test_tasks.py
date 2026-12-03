@@ -231,3 +231,53 @@ def test_separate_work_bypass_trims_without_model(
         None,
         keys.guitar_key(stem),
     )
+
+
+def test_late_success_after_stale_does_not_block_retry(
+    db: Session, stem: Stem, session_factory: Callable[[], Session], enqueue: EnqueueSpy
+) -> None:
+    """멈춘 작업으로 실패 처리된 뒤 늦게 끝난 분리가 다시 시도를 막지 않는다 (#89, QA-BUG-01)."""
+    run_stage(stem.id, StemStage.PREPROCESS, ok("in.wav"), session_factory)
+
+    def late(db_: Session, s: Stem, tmp: Path) -> StageOutcome:
+        # 실행 도중 조회에서 멈춘 작업으로 판정돼 실패로 바뀌었다
+        with session_factory() as other:
+            row = other.get(Stem, s.id)
+            assert row is not None
+            row.status, row.error_code = StemStatus.FAILED, "AI_WORKER_TIMEOUT"
+            other.commit()
+        return StageOutcome(output_key="late.wav", model="m")
+
+    assert not run_stage(stem.id, StemStage.SEPARATION, late, session_factory)
+    assert _results(db, stem.id)[-1] == ("separation", "failed", 1, "AI_WORKER_TIMEOUT")
+    assert _reload(db, stem).status == "failed"
+
+    service.retry_stem(db, WS, stem.id, enqueue=enqueue)
+    assert run_stage(stem.id, StemStage.SEPARATION, ok("guitar.wav"), session_factory)
+    s = _reload(db, stem)
+    assert (s.status, s.storage_key) == ("success", "guitar.wav")
+    assert _results(db, stem.id)[-1] == ("separation", "success", 2, None)
+
+
+def test_older_attempt_finishing_late_keeps_success_record(
+    db: Session, stem: Stem, session_factory: Callable[[], Session]
+) -> None:
+    """더 새 시도가 이미 시작됐으면 이전 시도의 성공은 기록만 하고 상태는 건드리지 않는다."""
+
+    def work(db_: Session, s: Stem, tmp: Path) -> StageOutcome:
+        with session_factory() as other:
+            other.add(
+                StemStageResult(
+                    stem_id=s.id,
+                    stage="preprocess",
+                    status="processing",
+                    attempt=2,
+                    started_at=datetime.now(UTC),
+                )
+            )
+            other.commit()
+        return StageOutcome(output_key="old.wav", model="m")
+
+    assert not run_stage(stem.id, StemStage.PREPROCESS, work, session_factory)
+    assert _results(db, stem.id)[0] == ("preprocess", "success", 1, None)
+    assert _reload(db, stem).status == "processing"
