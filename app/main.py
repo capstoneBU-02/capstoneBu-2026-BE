@@ -39,7 +39,8 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Capstone Backend",
         version="0.1.0",
-        debug=settings.app_debug,
+        # debug를 켜면 Starlette가 등록한 오류 처리기 대신 Traceback을 응답한다 (#91, QA-ENV-02).
+        # 예상 못 한 오류도 항상 표준 JSON 봉투로 응답하고 Traceback은 로그에만 남긴다
         lifespan=lifespan,
     )
 
