@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     s3_presigned_expires_seconds: int = 900
 
     # AI 파이프라인 (env: AI_*). 모델 이름·임계값은 코드에 하드코딩하지 않고 여기서 읽는다.
-    ai_config_version: str = "2026-12-02"  # 결과 재현용. 모델·임계값을 바꾸면 함께 올린다
+    ai_config_version: str = "2026-12-04.3"  # 결과 재현용. 모델·임계값을 바꾸면 함께 올린다
     ai_separation_model: str = "BS-Roformer-SW.ckpt"
     ai_separation_fallback: str = "htdemucs_6s"
     ai_transcription_weights: str = "icassp2022-onnx"  # basic-pitch. 미세조정 시 ft-YYYYMMDD
@@ -42,6 +42,19 @@ class Settings(BaseSettings):
     ai_onset_threshold: float = 0.5
     ai_frame_threshold: float = 0.3
     ai_low_confidence: float = 0.4
+    ai_min_note_confidence: float = 0.25  # 이 미만 극저신뢰 유령음은 후처리에서 제거
+    ai_ghost_note_max_ms: float = 150.0  # 이 길이 미만 + low_confidence 미만 단발 잡음 제거
+    ai_min_onset_confidence: float = 0.20  # low_confidence이면서 onset도 이 미만인 잔향/블리드 제거
+    ai_harmonic_window_ms: float = 50.0  # 동시 배음(+12/+19/+24) 억제 시간 창
+    ai_harmonic_confidence_ratio: float = 0.75  # 기음 대비 배음 신뢰도 비율 상한
+    ai_input_peak_dbfs: float = -1.0  # 전사 입력 임시 피크 정규화 목표 (저장본 미수정)
+    ai_input_norm_min_dbfs: float = -45.0  # 이 미만 무음/극저음 구간은 증폭 제외
+    ai_input_norm_max_gain_db: float = 18.0  # 과도한 잡음 증폭 방지 게인 상한
+    ai_note_energy_abs_floor_dbfs: float = -45.0  # 이 미만 극저음 구간의 가짜 음표 제거
+    ai_note_energy_min_rel_db: float = -14.0  # 활성 연주 P90 대비 이 미만 조용한 구간 제거
+    ai_note_energy_soft_rel_db: float = -10.0  # 이 미만 구간에서 저신뢰·약한 onset 음표 제거
+    ai_chord_min_confidence: float = 0.60  # 이 이상 확신된 코드 구간에서만 코드 외 블리드 억제
+    ai_chord_filter_max_confidence: float = 0.48  # 약한 코드 외 잡음 억제 신뢰도 상한
     # 음 인식 후처리 (basic-pitch). 주파수 범위는 표준 튜닝 최저음 근처부터 1현 24프렛 근처까지
     ai_min_note_length_ms: float = 58.0
     ai_min_frequency_hz: float = 80.0
@@ -50,6 +63,7 @@ class Settings(BaseSettings):
     ai_separation_rms_db: float = 30.0
     # 타브 운지 Viterbi 비용 가중치. env는 JSON: AI_TAB_WEIGHTS='{"span": 1.0, ...}'
     ai_tab_weights: dict[str, float] = {"span": 1.0, "pos": 0.1, "move": 0.5, "strskip": 0.3}
+    ai_tab_chord_voicing_bonus: float = 1.8  # 표준 기타 코드/파워코드/옥타브 보이싱 보너스
     ai_tab_max_fret: int = 22
     ai_tab_span_limit: int = 4  # 이 프렛 범위를 넘는 만큼 span 벌점을 더한다
     ai_tab_span_penalty: float = 100.0

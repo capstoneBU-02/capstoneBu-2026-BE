@@ -107,3 +107,30 @@ def test_input_notes_are_not_changed() -> None:
     check_playable(notes)
 
     assert [note.playable for note in notes] == [True, True]
+
+
+def test_unbarreable_five_note_chord_is_marked_unplayable() -> None:
+    # 다섯 줄이 모두 서로 다른 프렛이면 네 손가락으로 잡을 수 없다
+    notes = [
+        make_note(6, 2),
+        make_note(5, 3),
+        make_note(4, 4),
+        make_note(3, 5),
+        make_note(2, 6),
+    ]
+
+    assert playable_flags(notes) == [False] * 5
+
+
+def test_valid_barre_chord_stays_playable() -> None:
+    # F 바레 코드 (6:1, 5:3, 4:3, 3:2, 2:1, 1:1)는 연주 가능하다
+    notes = [
+        make_note(6, 1),
+        make_note(5, 3),
+        make_note(4, 3),
+        make_note(3, 2),
+        make_note(2, 1),
+        make_note(1, 1),
+    ]
+
+    assert playable_flags(notes) == [True] * 6
