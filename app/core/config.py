@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     s3_presigned_expires_seconds: int = 900
 
     # AI 파이프라인 (env: AI_*). 모델 이름·임계값은 코드에 하드코딩하지 않고 여기서 읽는다.
-    ai_config_version: str = "2026-12-02"  # 결과 재현용. 모델·임계값을 바꾸면 함께 올린다
+    ai_config_version: str = "2026-12-04"  # 결과 재현용. 모델·임계값을 바꾸면 함께 올린다
     ai_separation_model: str = "BS-Roformer-SW.ckpt"
     ai_separation_fallback: str = "htdemucs_6s"
     ai_transcription_weights: str = "icassp2022-onnx"  # basic-pitch. 미세조정 시 ft-YYYYMMDD
@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     ai_onset_threshold: float = 0.5
     ai_frame_threshold: float = 0.3
     ai_low_confidence: float = 0.4
+    ai_min_note_confidence: float = 0.25  # 이 미만 극저신뢰 유령음은 후처리에서 제거
+    ai_ghost_note_max_ms: float = 150.0  # 이 길이 미만 + low_confidence 미만 단발 잡음 제거
+    ai_min_onset_confidence: float = 0.20  # low_confidence이면서 onset도 이 미만인 잔향/블리드 제거
+    ai_harmonic_window_ms: float = 50.0  # 동시 배음(+12/+19/+24) 억제 시간 창
+    ai_harmonic_confidence_ratio: float = 0.75  # 기음 대비 배음 신뢰도 비율 상한
+    ai_input_peak_dbfs: float = -1.0  # 전사 입력 임시 피크 정규화 목표 (저장본 미수정)
+    ai_input_norm_min_dbfs: float = -45.0  # 이 미만 무음/극저음 구간은 증폭 제외
+    ai_input_norm_max_gain_db: float = 18.0  # 과도한 잡음 증폭 방지 게인 상한
     # 음 인식 후처리 (basic-pitch). 주파수 범위는 표준 튜닝 최저음 근처부터 1현 24프렛 근처까지
     ai_min_note_length_ms: float = 58.0
     ai_min_frequency_hz: float = 80.0

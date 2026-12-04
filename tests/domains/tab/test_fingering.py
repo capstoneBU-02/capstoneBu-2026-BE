@@ -171,3 +171,60 @@ def test_max_states_limits_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
     result = assign_fingering(chord([48, 52, 55, 60, 64]), E_STANDARD)
 
     assert positions(result) == [(5, 3), (4, 2), (3, 0), (2, 1), (1, 0)]
+
+
+def test_ringing_arpeggio_keeps_unused_string_and_compact_span() -> None:
+    # 1현 8프렛 C5(72)가 2박 지속되는 동안 0.5박 뒤 G4(67)는 3현 12가 아닌 2현 8프렛으로 유지
+    notes = [
+        QuantizedNote(
+            start=0.0,
+            end=1.0,
+            pitch=72,
+            velocity=0.5,
+            confidence=0.9,
+            beat=0.0,
+            duration=2.0,
+        ),
+        QuantizedNote(
+            start=0.25,
+            end=0.75,
+            pitch=67,
+            velocity=0.5,
+            confidence=0.9,
+            beat=0.5,
+            duration=1.0,
+        ),
+        QuantizedNote(
+            start=0.5,
+            end=1.0,
+            pitch=64,
+            velocity=0.5,
+            confidence=0.9,
+            beat=1.0,
+            duration=1.0,
+        ),
+    ]
+
+    result = assign_fingering(notes, E_STANDARD)
+    frets = [note.fret for note in result if note.fret > 0]
+
+    assert len({note.string for note in result}) == 3
+    assert max(frets) - min(frets) <= 4
+
+
+def test_fast_sixteenth_sequence_avoids_large_fret_jump() -> None:
+    # 16분음표 간격으로 이어질 때 22프렛 급점프 대신 가까운 포지션을 선택한다
+    notes = [make_note(72, beat=0.0), make_note(64, beat=0.25), make_note(67, beat=0.5)]
+
+    result = assign_fingering(notes, E_STANDARD)
+
+    assert all(note.playable for note in check_playable(result))
+
+
+def test_high_fret_melody_avoids_unnecessary_open_string_jump() -> None:
+    notes = [make_note(76, beat=0.0), make_note(64, beat=0.25), make_note(74, beat=0.5)]
+
+    result = assign_fingering(notes, E_STANDARD)
+
+    # 1현 12 -> 2현 0 -> 1현 10 대신 고프렛 포지션(3현 9 등) 안에서 자연스럽게 이어진다
+    assert result[1].fret > 0

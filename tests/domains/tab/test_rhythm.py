@@ -45,6 +45,25 @@ def test_chord_notes_share_start_and_keep_own_length() -> None:
     assert result == [(0.0, 2.0), (0.0, 1.0)]
 
 
+def test_different_pitch_sustained_note_is_not_cut_by_next_note() -> None:
+    result = positions([note(0.0, 1.5, 60), note(0.5, 1.0, 67)])
+
+    assert result == [(0.0, 3.0), (1.0, 1.0)]
+
+
+def test_strummed_chord_within_cluster_window_shares_beat() -> None:
+    result = positions([note(0.0, 1.0, 48), note(0.025, 1.0, 52), note(0.038, 1.0, 55)])
+
+    assert result == [(0.0, 2.0), (0.0, 2.0), (0.0, 2.0)]
+
+
+def test_single_slightly_jittered_note_stays_on_sixteenth_grid() -> None:
+    # 0.15s(=0.30 beat)는 1/3(0.333)에 살짝 가깝지만 박 내 단독 음이므로 16분으로 안정화된다
+    result = positions([note(0.15, 0.35, 64), note(0.5, 1.0, 67)])
+
+    assert result == [(0.25, 0.5), (1.0, 1.0)]
+
+
 def test_very_short_note_gets_one_grid_unit() -> None:
     assert positions([note(1.0, 1.01)]) == [(2.0, 0.25)]
 

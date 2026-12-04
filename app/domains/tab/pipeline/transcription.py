@@ -4,6 +4,8 @@ CMP의 transcribe_both도 이 함수를 쓴다. 시간은 구간 시작 기준 �
 AI 라이브러리는 api·CI에 없으므로 함수 안에서 import한다.
 """
 
+import math
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -17,6 +19,10 @@ from app.domains.tab.schemas import Note, PlayingCondition
 PUBLIC_WEIGHTS = "icassp2022-onnx"
 LOWEST_MIDI_PITCH = 21  # Basic Pitch 출력의 첫 칸 (A0)
 BEND_STEPS_PER_SEMITONE = 3  # Basic Pitch 벤딩 단위는 1/3 반음
+HARMONIC_INTERVALS = frozenset({12, 19, 24})
+HARMONIC_MAX_DURATION_SEC = 0.18
+HARMONIC_MIN_ONSET_CONF = 0.35
+BEND_NOISE_THRESHOLD = 0.5  # 반음 미만 일정 미세 편차는 벤딩에서 제외
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,7 @@ class RawNote:
     velocity: float
     confidence: float
     bend: tuple[float, ...] = ()
+    onset_confidence: float = 1.0
 
 
 def transcribe(audio_path: str, condition: PlayingCondition, settings: Settings) -> list[Note]:
@@ -39,11 +46,16 @@ def transcribe(audio_path: str, condition: PlayingCondition, settings: Settings)
 def postprocess(
     notes: Sequence[RawNote], condition: PlayingCondition, settings: Settings
 ) -> list[Note]:
-    """최저음 밖 제거, 짧은 끊김 합치기, 동시 음 수 제한, 낮은 신뢰도 표시."""
-    lowest = min(pitch_from_name(name) for name in condition.tuning) + condition.capo
-    kept = [note for note in notes if note.pitch >= lowest]
-    merged = _merge_short_gaps(kept, settings.ai_note_merge_gap_ms / 1000)
-    limited = _limit_polyphony(merged, condition.strings)
+    """음역 밖 제거, 짧은 끊김 합치기(재피킹 제외), 배음·유령음 제거, 동시 음 수 제한."""
+    open_pitches = [pitch_from_name(name) + condition.capo for name in condition.tuning]
+    lowest = min(open_pitches)
+    highest = max(open_pitches) + settings.ai_tab_max_fret + 2
+    kept = [note for note in notes if lowest <= note.pitch <= highest]
+    merged = _merge_short_gaps(
+        kept, settings.ai_note_merge_gap_ms / 1000, settings.ai_onset_threshold
+    )
+    cleaned = _drop_ghost_notes(_suppress_harmonics(merged, settings), settings)
+    limited = _limit_polyphony(cleaned, condition.strings)
     return [
         Note(
             start=note.start,
@@ -51,19 +63,29 @@ def postprocess(
             pitch=note.pitch,
             velocity=note.velocity,
             confidence=note.confidence,
-            bend=note.bend,
+            bend=_clean_bend(note.bend),
             low_confidence=note.confidence < settings.ai_low_confidence,
         )
         for note in limited
     ]
 
 
-def _merge_short_gaps(notes: Sequence[RawNote], max_gap: float) -> list[RawNote]:
-    """같은 음높이가 max_gap초 이내로 끊겼다 이어지면 하나로 합친다."""
+def _merge_short_gaps(
+    notes: Sequence[RawNote], max_gap: float, onset_threshold: float
+) -> list[RawNote]:
+    """같은 음높이가 max_gap초 이내로 끊겼다 이어지면 하나로 합친다.
+
+    단, 실제로 음이 끊긴 뒤 뚜렷한 재피킹(onset)이 관측된 경우는 별도 음으로 유지한다.
+    """
     merged: list[RawNote] = []
     for note in sorted(notes, key=lambda n: (n.pitch, n.start)):
         last = merged[-1] if merged else None
-        if last is not None and last.pitch == note.pitch and note.start - last.end <= max_gap:
+        if (
+            last is not None
+            and last.pitch == note.pitch
+            and note.start - last.end <= max_gap
+            and not (note.start > last.end and note.onset_confidence >= onset_threshold)
+        ):
             merged[-1] = _join(last, note)
         else:
             merged.append(note)
@@ -87,7 +109,65 @@ def _join(first: RawNote, second: RawNote) -> RawNote:
         velocity=max(first.velocity, second.velocity),
         confidence=confidence,
         bend=first.bend + second.bend,
+        onset_confidence=max(first.onset_confidence, second.onset_confidence),
     )
+
+
+def _suppress_harmonics(notes: Sequence[RawNote], settings: Settings) -> list[RawNote]:
+    """동시 시작하는 기음의 옥타브/12도 위 약한 배음 스파이크를 억제한다."""
+    window = settings.ai_harmonic_window_ms / 1000
+    ratio = settings.ai_harmonic_confidence_ratio
+    ordered = sorted(notes, key=lambda n: (n.start, n.pitch))
+    removed: set[int] = set()
+    for i, high in enumerate(ordered):
+        for j, low in enumerate(ordered):
+            if i == j or j in removed:
+                continue
+            if abs(high.start - low.start) > window:
+                continue
+            if high.pitch - low.pitch not in HARMONIC_INTERVALS:
+                continue
+            if high.confidence >= low.confidence * ratio:
+                continue
+            dur = high.end - high.start
+            if (
+                high.confidence < settings.ai_low_confidence
+                or dur < HARMONIC_MAX_DURATION_SEC
+                or high.onset_confidence < HARMONIC_MIN_ONSET_CONF
+            ):
+                removed.add(i)
+                break
+    return [note for i, note in enumerate(ordered) if i not in removed]
+
+
+def _drop_ghost_notes(notes: Sequence[RawNote], settings: Settings) -> list[RawNote]:
+    """극저신뢰 유령음, 짧은 저신뢰 스파이크, onset 없는 저신뢰 잔향을 제거한다."""
+    min_conf = settings.ai_min_note_confidence
+    max_ghost_sec = settings.ai_ghost_note_max_ms / 1000
+    low_conf = settings.ai_low_confidence
+    min_onset = settings.ai_min_onset_confidence
+    kept: list[RawNote] = []
+    for note in notes:
+        if note.confidence < min_conf:
+            continue
+        dur = note.end - note.start
+        if note.confidence < low_conf and (
+            dur < max_ghost_sec or note.onset_confidence < min_onset
+        ):
+            continue
+        kept.append(note)
+    return kept
+
+
+def _clean_bend(bend: tuple[float, ...]) -> tuple[float, ...]:
+    """미세 튜닝 편차(반음 미만)만 일정하게 깔린 노이즈성 벤딩을 정리한다."""
+    if not bend:
+        return ()
+    if max(abs(step) for step in bend) < BEND_NOISE_THRESHOLD and (
+        max(bend) - min(bend) < BEND_NOISE_THRESHOLD
+    ):
+        return ()
+    return bend
 
 
 def _limit_polyphony(notes: Sequence[RawNote], max_notes: int) -> list[RawNote]:
@@ -127,32 +207,66 @@ def _load_model(path: str) -> Any:
     return Model(path)
 
 
+def _normalized_audio_path(audio_path: str, settings: Settings, tmp_dir: Path) -> str:
+    """전사 직전 임시 WAV의 피크를 목표 dBFS로 맞춘다 (원본 저장 파일은 수정하지 않음)."""
+    import numpy as np
+    import soundfile as sf
+
+    data, sr = sf.read(audio_path, dtype="float32", always_2d=True)
+    if data.size == 0:
+        return audio_path
+    rms = float(np.sqrt(np.mean(np.square(data))))
+    rms_db = 20.0 * math.log10(rms) if rms > 0 else -math.inf
+    peak = float(np.max(np.abs(data)))
+    if rms_db < settings.ai_input_norm_min_dbfs or peak <= 0.0:
+        return audio_path
+
+    target_peak = 10.0 ** (settings.ai_input_peak_dbfs / 20.0)
+    max_gain = 10.0 ** (settings.ai_input_norm_max_gain_db / 20.0)
+    gain = min(target_peak / peak, max_gain)
+    if abs(gain - 1.0) <= 0.05:
+        return audio_path
+
+    out_path = tmp_dir / "normalized.wav"
+    normalized = np.clip(data * gain, -1.0, 1.0)
+    sf.write(str(out_path), normalized, sr, subtype="FLOAT")
+    return str(out_path)
+
+
 def _infer(audio_path: str, settings: Settings) -> list[RawNote]:
     from basic_pitch.inference import predict
     from basic_pitch.note_creation import model_frames_to_time
 
-    model_output, _, events = predict(
-        audio_path,
-        _load_model(str(model_path(settings))),
-        onset_threshold=settings.ai_onset_threshold,
-        frame_threshold=settings.ai_frame_threshold,
-        minimum_note_length=settings.ai_min_note_length_ms,
-        minimum_frequency=settings.ai_min_frequency_hz,
-        maximum_frequency=settings.ai_max_frequency_hz,
-    )
+    # 상한 주파수가 MIDI bin 경계에 걸려 E6 등 최고음이 누락되지 않도록 1반음 여유를 둔다
+    max_freq = settings.ai_max_frequency_hz * (2.0 ** (1.0 / 12.0))
+    with tempfile.TemporaryDirectory(prefix="bp-norm-") as tmp_dir:
+        infer_path = _normalized_audio_path(audio_path, settings, Path(tmp_dir))
+        model_output, _, events = predict(
+            infer_path,
+            _load_model(str(model_path(settings))),
+            onset_threshold=settings.ai_onset_threshold,
+            frame_threshold=settings.ai_frame_threshold,
+            minimum_note_length=settings.ai_min_note_length_ms,
+            minimum_frequency=settings.ai_min_frequency_hz,
+            maximum_frequency=max_freq,
+        )
     frames = model_output["note"]
+    onsets = model_output["onset"]
     times = model_frames_to_time(frames.shape[0])
-    return [_to_raw_note(event, frames, times) for event in events]
+    return [_to_raw_note(event, frames, onsets, times) for event in events]
 
 
-def _to_raw_note(event: Any, frames: Any, times: Any) -> RawNote:
-    """음이 울리는 동안의 note 확률 평균을 신뢰도로 쓴다 (Basic Pitch는 음별 신뢰도를 주지 않음)."""
+def _to_raw_note(event: Any, frames: Any, onsets: Any, times: Any) -> RawNote:
+    """음이 울리는 동안의 note 확률 평균과 시작 부근 onset 피크 확률을 함께 기록한다."""
     import numpy as np
 
     start, end, pitch, amplitude, bends = event
+    pitch_idx = int(pitch) - LOWEST_MIDI_PITCH
     first = int(np.searchsorted(times, start, side="left"))
     last = max(int(np.searchsorted(times, end, side="right")), first + 1)
-    confidence = float(np.mean(frames[first:last, int(pitch) - LOWEST_MIDI_PITCH]))
+    confidence = float(np.mean(frames[first:last, pitch_idx]))
+    onset_slice = onsets[max(0, first - 1) : min(onsets.shape[0], first + 2), pitch_idx]
+    onset_confidence = float(np.max(onset_slice)) if onset_slice.size else confidence
     return RawNote(
         start=max(float(start), 0.0),
         end=max(float(end), float(start), 0.0),
@@ -160,4 +274,5 @@ def _to_raw_note(event: Any, frames: Any, times: Any) -> RawNote:
         velocity=min(max(float(amplitude), 0.0), 1.0),
         confidence=min(max(confidence, 0.0), 1.0),
         bend=tuple(step / BEND_STEPS_PER_SEMITONE for step in (bends or [])),
+        onset_confidence=min(max(onset_confidence, 0.0), 1.0),
     )
