@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from app.core.config import Settings, get_settings
+from app.domains.tab.pipeline.chords import is_standard_guitar_tuning, voicing_bonus
 from app.domains.tab.pipeline.playability import BEAT_TOLERANCE, group_by_beat, is_unbarreable
 from app.domains.tab.schemas import PlayingCondition, QuantizedNote, TabNote
 
@@ -71,18 +72,26 @@ def assign_fingering(notes: Sequence[QuantizedNote], condition: PlayingCondition
 
     settings = get_settings()
     open_pitches = _open_pitches(condition)
+    use_chord_voicings = is_standard_guitar_tuning(open_pitches)
     beats = [beat for beat, _ in groups]
     group_notes = [
         [(notes[i].pitch, notes[i].beat + notes[i].duration) for i in indices]
         for _, indices in groups
     ]
     state_lists = [
-        _build_states([notes[i].pitch for i in indices], open_pitches, settings)
+        _build_states(
+            [notes[i].pitch for i in indices],
+            open_pitches,
+            settings,
+            use_chord_voicings=use_chord_voicings,
+        )
         for _, indices in groups
     ]
 
     positions: dict[int, _Position] = {}
-    path = _best_path(state_lists, beats, group_notes, settings)
+    path = _best_path(
+        state_lists, beats, group_notes, settings, use_chord_voicings=use_chord_voicings
+    )
     for (_, indices), state in zip(groups, path, strict=True):
         positions.update(zip(indices, state.positions, strict=True))
 
@@ -107,7 +116,11 @@ def _open_pitches(condition: PlayingCondition) -> dict[int, int]:
 
 
 def _build_states(
-    pitches: Sequence[int], open_pitches: Mapping[int, int], settings: Settings
+    pitches: Sequence[int],
+    open_pitches: Mapping[int, int],
+    settings: Settings,
+    *,
+    use_chord_voicings: bool = False,
 ) -> list[_State]:
     """한 시점의 손 모양 후보를 비용 낮은 순으로 만든다."""
     candidates = [_candidates(pitch, open_pitches, settings.ai_tab_max_fret) for pitch in pitches]
@@ -118,7 +131,10 @@ def _build_states(
         # 줄이 겹칠 수밖에 없으면 낮은 프렛으로 두고 check_playable이 표시하게 한다
         assignments = [tuple(min(options, key=lambda p: p.fret) for options in candidates)]
 
-    states = [_to_state(positions, settings) for positions in assignments]
+    states = [
+        _to_state(positions, settings, use_chord_voicings=use_chord_voicings)
+        for positions in assignments
+    ]
     states.sort(key=lambda state: (state.cost, state.positions))
     return states[: settings.ai_tab_max_states]
 
@@ -160,7 +176,9 @@ def _distinct_assignments(
             yield (position, *rest)
 
 
-def _to_state(positions: tuple[_Position, ...], settings: Settings) -> _State:
+def _to_state(
+    positions: tuple[_Position, ...], settings: Settings, *, use_chord_voicings: bool = False
+) -> _State:
     frets = [position.fret for position in positions if position.fret > 0]
     if not frets:
         return _State(positions, 0.0, None)
@@ -171,14 +189,17 @@ def _to_state(positions: tuple[_Position, ...], settings: Settings) -> _State:
     cost = weights["span"] * span + weights["pos"] * center
     cost += settings.ai_tab_span_penalty * max(span - settings.ai_tab_span_limit, 0)
 
+    pos_tuples = [(position.string, position.fret) for position in positions]
     if len(positions) >= 2:
         strings = sorted(position.string for position in positions)
         internal_gaps = sum(max(b - a - 1, 0) for a, b in zip(strings, strings[1:], strict=False))
         cost += STRING_GAP_PENALTY * internal_gaps
         if any(position.fret == 0 for position in positions) and max(frets) >= HIGH_FRET_CONTEXT:
             cost += OPEN_HIGH_MIX_PENALTY
+        if use_chord_voicings:
+            cost -= voicing_bonus(pos_tuples, settings.ai_tab_chord_voicing_bonus)
 
-    if is_unbarreable([(p.string, p.fret) for p in positions]):
+    if is_unbarreable(pos_tuples):
         cost += UNBARREABLE_PENALTY
 
     return _State(positions, cost, center)
@@ -189,6 +210,8 @@ def _best_path(
     beats: Sequence[float],
     group_notes: Sequence[Sequence[tuple[int, float]]],
     settings: Settings,
+    *,
+    use_chord_voicings: bool = False,
 ) -> list[_State]:
     """시점별 후보에서 전체 비용이 가장 낮은 경로를 찾는다."""
     entries = [
@@ -204,7 +227,15 @@ def _best_path(
     for step in range(1, len(state_lists)):
         delta_beat = max(beats[step] - beats[step - 1], 0.0)
         entries = [
-            _extend(entries, state, beats[step], delta_beat, group_notes[step], settings)
+            _extend(
+                entries,
+                state,
+                beats[step],
+                delta_beat,
+                group_notes[step],
+                settings,
+                use_chord_voicings=use_chord_voicings,
+            )
             for state in state_lists[step]
         ]
 
@@ -243,17 +274,36 @@ def _extend(
     delta_beat: float,
     notes_meta: Sequence[tuple[int, float]],
     settings: Settings,
+    *,
+    use_chord_voicings: bool = False,
 ) -> _PathEntry:
     """이전 시점에서 이 상태로 오는 가장 싼 경로를 고른다."""
     best = min(
         previous,
         key=lambda entry: (
-            entry.cost + _transition_cost(entry, state, beat, delta_beat, notes_meta, settings)
+            entry.cost
+            + _transition_cost(
+                entry,
+                state,
+                beat,
+                delta_beat,
+                notes_meta,
+                settings,
+                use_chord_voicings=use_chord_voicings,
+            )
         ),
     )
     cost = (
         best.cost
-        + _transition_cost(best, state, beat, delta_beat, notes_meta, settings)
+        + _transition_cost(
+            best,
+            state,
+            beat,
+            delta_beat,
+            notes_meta,
+            settings,
+            use_chord_voicings=use_chord_voicings,
+        )
         + state.cost
     )
     hand = state.center if state.center is not None else best.hand
@@ -268,6 +318,8 @@ def _transition_cost(
     delta_beat: float,
     notes_meta: Sequence[tuple[int, float]],
     settings: Settings,
+    *,
+    use_chord_voicings: bool = False,
 ) -> float:
     weights = settings.ai_tab_weights
     move_cost = 0.0
@@ -288,7 +340,14 @@ def _transition_cost(
         move_cost = OPEN_CONTEXT_JUMP_PENALTY
 
     skipped = _skipped_strings(entry.state.positions, state.positions)
-    ring_cost = _ringing_cost(entry.active, state.positions, notes_meta, beat, settings)
+    ring_cost = _ringing_cost(
+        entry.active,
+        state.positions,
+        notes_meta,
+        beat,
+        settings,
+        use_chord_voicings=use_chord_voicings,
+    )
     return move_cost + weights["strskip"] * skipped + ring_cost
 
 
@@ -298,6 +357,8 @@ def _ringing_cost(
     notes_meta: Sequence[tuple[int, float]],
     beat: float,
     settings: Settings,
+    *,
+    use_chord_voicings: bool = False,
 ) -> float:
     ringing = [item for item in active if item.end_beat > beat + BEAT_TOLERANCE]
     if not ringing:
@@ -318,6 +379,16 @@ def _ringing_cost(
         span = max(combined) - min(combined)
         if span > settings.ai_tab_span_limit:
             cost += RINGING_SPAN_PENALTY * (span - settings.ai_tab_span_limit)
+
+    if use_chord_voicings:
+        combined_pos = [
+            (item.string, item.fret) for item in ringing if item.string not in new_strings
+        ] + [(pos.string, pos.fret) for pos in positions]
+        if (
+            len(combined_pos) >= 3
+            and voicing_bonus(combined_pos, settings.ai_tab_chord_voicing_bonus) > 0.0
+        ):
+            cost -= 0.5 * settings.ai_tab_chord_voicing_bonus
     return cost
 
 

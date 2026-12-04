@@ -28,6 +28,7 @@ from scipy.optimize import linear_sum_assignment
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.core.config import Settings, get_settings
+from app.domains.tab.pipeline.chords import voicing_bonus
 from app.domains.tab.pipeline.fingering import assign_fingering
 from app.domains.tab.pipeline.playability import check_playable, group_by_beat
 from app.domains.tab.pipeline.rhythm import BeatGrid, estimate_beats, quantize
@@ -157,6 +158,16 @@ def _build_synthetic_cases() -> list[tuple[str, np.ndarray, list[GtNote], BeatGr
         (2.35, 76, 0.08),
         (3.40, 84, 0.08),
     ]
+    # 5. 스트럼 코드(G, C) + 무음 구간 약한 잔류 블리드(-16 dB) + 코드 외 잡음 스파이크
+    chord_prog = [
+        *[GtNote(0.0, 0.90, p, 0.45) for p in (43, 47, 50, 55, 59, 67)],
+        *[GtNote(1.0, 1.90, p, 0.45) for p in (48, 52, 55, 60, 64)],
+    ]
+    quiet_bleed = [
+        (2.30, 66, 0.06),
+        (2.70, 70, 0.06),
+        (3.20, 61, 0.06),
+    ]
     return [
         ("low_vol_melody", _render_clip(melody, 4.5), melody, grid),
         ("triplet_passage", _render_clip(triplet, 3.0), triplet, grid),
@@ -165,6 +176,12 @@ def _build_synthetic_cases() -> list[tuple[str, np.ndarray, list[GtNote], BeatGr
             "harmonic_noise_riff",
             _render_clip(riff, 4.5, octave_bleed=0.65, spike_times=spikes),
             riff,
+            grid,
+        ),
+        (
+            "silent_bleed_chords",
+            _render_clip(chord_prog, 4.0, spike_times=quiet_bleed),
+            chord_prog,
             grid,
         ),
     ]
@@ -226,7 +243,13 @@ def _tab_quality_metrics(notes: Sequence[TabNote], tempo_bpm: float) -> dict[str
     prev_beat: float | None = None
     prev_center: float | None = None
     impossible_chords = 0
+    multi_note_groups = 0
+    standard_voicing_hits = 0
     for beat, idxs in groups:
+        if len(idxs) >= 2:
+            multi_note_groups += 1
+            if voicing_bonus([(notes[i].string, notes[i].fret) for i in idxs], 1.0) > 0.0:
+                standard_voicing_hits += 1
         pressed = [notes[i].fret for i in idxs if notes[i].fret > 0]
         if pressed:
             span = max(pressed) - min(pressed)
@@ -268,6 +291,8 @@ def _tab_quality_metrics(notes: Sequence[TabNote], tempo_bpm: float) -> dict[str
         "fast_big_jumps_5plus": fast_big_jumps,
         "ringing_conflicts": ringing_conflicts,
         "impossible_chords": impossible_chords,
+        "multi_note_groups": multi_note_groups,
+        "standard_voicing_hits": standard_voicing_hits,
         "tempo_bpm": round(tempo_bpm, 2),
     }
 

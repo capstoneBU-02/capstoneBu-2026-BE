@@ -7,12 +7,13 @@ AI 라이브러리는 api·CI에 없으므로 함수 안에서 import한다.
 import math
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from app.core.config import Settings
+from app.domains.tab.pipeline.chords import ChordTimeline, estimate_audio_chords
 from app.domains.tab.pipeline.fingering import pitch_from_name
 from app.domains.tab.schemas import Note, PlayingCondition
 
@@ -23,6 +24,14 @@ HARMONIC_INTERVALS = frozenset({12, 19, 24})
 HARMONIC_MAX_DURATION_SEC = 0.18
 HARMONIC_MIN_ONSET_CONF = 0.35
 BEND_NOISE_THRESHOLD = 0.5  # 반음 미만 일정 미세 편차는 벤딩에서 제외
+ENERGY_FRAME_SEC = 0.05
+ENERGY_HOP_SEC = 0.025
+NOTE_ENERGY_MIN_WINDOW_SEC = 0.06
+NOTE_ENERGY_MAX_WINDOW_SEC = 0.15
+CHORD_MELODY_MIN_DUR_SEC = 0.45
+CHORD_MELODY_MIN_CONF = 0.35
+CHORD_MELODY_MIN_ONSET = 0.55
+CHORD_WEAK_REL_DB = -8.0
 
 
 @dataclass(frozen=True)
@@ -36,26 +45,35 @@ class RawNote:
     confidence: float
     bend: tuple[float, ...] = ()
     onset_confidence: float = 1.0
+    energy_db: float | None = None
+    rel_energy_db: float | None = None
 
 
 def transcribe(audio_path: str, condition: PlayingCondition, settings: Settings) -> list[Note]:
     """기타 음원에서 음을 찾는다. 음이 없으면 빈 목록이고, 실패 판정은 호출한 쪽이 한다."""
-    return postprocess(_infer(audio_path, settings), condition, settings)
+    raw_notes = _attach_audio_energy(_infer(audio_path, settings), audio_path, settings)
+    chord_timeline = estimate_audio_chords(audio_path, settings)
+    return postprocess(raw_notes, condition, settings, chord_timeline=chord_timeline)
 
 
 def postprocess(
-    notes: Sequence[RawNote], condition: PlayingCondition, settings: Settings
+    notes: Sequence[RawNote],
+    condition: PlayingCondition,
+    settings: Settings,
+    chord_timeline: ChordTimeline | None = None,
 ) -> list[Note]:
-    """음역 밖 제거, 짧은 끊김 합치기(재피킹 제외), 배음·유령음 제거, 동시 음 수 제한."""
+    """음역·에너지 게이트, 짧은 끊김 합치기, 배음·유령음·코드 외 블리드 제거, 동시 음 제한."""
     open_pitches = [pitch_from_name(name) + condition.capo for name in condition.tuning]
     lowest = min(open_pitches)
     highest = max(open_pitches) + settings.ai_tab_max_fret + 2
-    kept = [note for note in notes if lowest <= note.pitch <= highest]
+    in_range = [note for note in notes if lowest <= note.pitch <= highest]
+    energized = _filter_by_energy(in_range, settings)
     merged = _merge_short_gaps(
-        kept, settings.ai_note_merge_gap_ms / 1000, settings.ai_onset_threshold
+        energized, settings.ai_note_merge_gap_ms / 1000, settings.ai_onset_threshold
     )
     cleaned = _drop_ghost_notes(_suppress_harmonics(merged, settings), settings)
-    limited = _limit_polyphony(cleaned, condition.strings)
+    chord_filtered = _filter_out_of_chord_bleed(cleaned, chord_timeline, settings)
+    limited = _limit_polyphony(chord_filtered, condition.strings)
     return [
         Note(
             start=note.start,
@@ -92,6 +110,14 @@ def _merge_short_gaps(
     return sorted(merged, key=lambda n: (n.start, n.pitch))
 
 
+def _max_opt(first: float | None, second: float | None) -> float | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return max(first, second)
+
+
 def _join(first: RawNote, second: RawNote) -> RawNote:
     """신뢰도는 길이로 가중 평균한다."""
     first_length = max(first.end - first.start, 0.0)
@@ -110,7 +136,109 @@ def _join(first: RawNote, second: RawNote) -> RawNote:
         confidence=confidence,
         bend=first.bend + second.bend,
         onset_confidence=max(first.onset_confidence, second.onset_confidence),
+        energy_db=_max_opt(first.energy_db, second.energy_db),
+        rel_energy_db=_max_opt(first.rel_energy_db, second.rel_energy_db),
     )
+
+
+def _attach_audio_energy(
+    notes: Sequence[RawNote], audio_path: str, settings: Settings
+) -> list[RawNote]:
+    """음표 시작 구간의 실제 오디오 RMS와 활성 연주 P90 대비 상대 dB를 기록한다."""
+    import numpy as np
+    import soundfile as sf
+
+    if not notes:
+        return []
+    data, sr = sf.read(audio_path, dtype="float32", always_2d=True)
+    if data.size == 0:
+        return []
+    mono = data.mean(axis=1)
+    if mono.size == 0:
+        return []
+
+    frame_len = max(int(sr * ENERGY_FRAME_SEC), 1)
+    hop = max(int(sr * ENERGY_HOP_SEC), 1)
+    sq = np.square(mono, dtype=np.float64)
+    if len(sq) < frame_len:
+        frame_rms = np.array([math.sqrt(float(np.mean(sq)))], dtype=np.float64)
+    else:
+        csum = np.concatenate(([0.0], np.cumsum(sq)))
+        starts = np.arange(0, len(sq) - frame_len + 1, hop)
+        frame_rms = np.sqrt(np.maximum((csum[starts + frame_len] - csum[starts]) / frame_len, 0.0))
+    frame_dbs = np.where(frame_rms > 1e-12, 20.0 * np.log10(np.maximum(frame_rms, 1e-12)), -120.0)
+    active_dbs = frame_dbs[frame_dbs >= settings.ai_silence_dbfs]
+    if active_dbs.size == 0:
+        return []
+    active_ref_db = float(np.percentile(active_dbs, 90))
+
+    attached: list[RawNote] = []
+    for note in notes:
+        start_idx = max(0, min(int(note.start * sr), len(mono) - 1))
+        win_end = max(
+            note.start + NOTE_ENERGY_MIN_WINDOW_SEC,
+            min(note.end, note.start + NOTE_ENERGY_MAX_WINDOW_SEC),
+        )
+        end_idx = max(start_idx + 1, min(int(win_end * sr), len(mono)))
+        seg = mono[start_idx:end_idx]
+        note_rms = float(np.sqrt(np.mean(np.square(seg, dtype=np.float64)))) if seg.size else 0.0
+        note_db = 20.0 * math.log10(note_rms) if note_rms > 1e-12 else -120.0
+        attached.append(replace(note, energy_db=note_db, rel_energy_db=note_db - active_ref_db))
+    return attached
+
+
+def _filter_by_energy(notes: Sequence[RawNote], settings: Settings) -> list[RawNote]:
+    """소리 없는 무음·잔류 블리드 구간의 가짜 음표를 실제 오디오 에너지로 걸러낸다."""
+    kept: list[RawNote] = []
+    for note in notes:
+        if note.energy_db is None or note.rel_energy_db is None:
+            kept.append(note)
+            continue
+        if note.energy_db < settings.ai_note_energy_abs_floor_dbfs:
+            continue
+        if note.rel_energy_db < settings.ai_note_energy_min_rel_db:
+            continue
+        if note.rel_energy_db < settings.ai_note_energy_soft_rel_db and (
+            note.confidence < settings.ai_low_confidence
+            or note.onset_confidence < settings.ai_onset_threshold
+        ):
+            continue
+        kept.append(note)
+    return kept
+
+
+def _filter_out_of_chord_bleed(
+    notes: Sequence[RawNote], chord_timeline: ChordTimeline | None, settings: Settings
+) -> list[RawNote]:
+    """확신된 코드 구간 밖의 약한 블리드·유령음만 선별적으로 억제한다."""
+    if chord_timeline is None or not chord_timeline.spans:
+        return list(notes)
+    kept: list[RawNote] = []
+    for note in notes:
+        span = chord_timeline.chord_at(note.start)
+        if span is None or span.root < 0 or span.confidence < settings.ai_chord_min_confidence:
+            kept.append(note)
+            continue
+        if (note.pitch % 12) in span.pitch_classes:
+            kept.append(note)
+            continue
+        dur = note.end - note.start
+        if (
+            dur >= CHORD_MELODY_MIN_DUR_SEC
+            and note.confidence >= CHORD_MELODY_MIN_CONF
+            and note.onset_confidence >= CHORD_MELODY_MIN_ONSET
+        ):
+            kept.append(note)
+            continue
+        if note.confidence < settings.ai_low_confidence:
+            continue
+        if note.confidence < settings.ai_chord_filter_max_confidence and (
+            note.onset_confidence < settings.ai_onset_threshold
+            or (note.rel_energy_db is not None and note.rel_energy_db < CHORD_WEAK_REL_DB)
+        ):
+            continue
+        kept.append(note)
+    return kept
 
 
 def _suppress_harmonics(notes: Sequence[RawNote], settings: Settings) -> list[RawNote]:

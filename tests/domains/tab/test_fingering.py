@@ -228,3 +228,44 @@ def test_high_fret_melody_avoids_unnecessary_open_string_jump() -> None:
 
     # 1현 12 -> 2현 0 -> 1현 10 대신 고프렛 포지션(3현 9 등) 안에서 자연스럽게 이어진다
     assert result[1].fret > 0
+
+
+def test_power_chord_prefers_standard_adjacent_shape() -> None:
+    # G5 파워코드: 개방현 분산 [(6,3),(4,0),(3,0)] 대신 [(6,3),(5,5),(4,5)] 표준 파워코드 선택
+    result = assign_fingering(chord([43, 50, 55]), E_STANDARD)
+
+    assert positions(result) == [(6, 3), (5, 5), (4, 5)]
+
+
+def test_octave_dyad_prefers_standard_octave_shape() -> None:
+    # C3+C4 [(5,3),(3,5)] / F3+F4 [(5,8),(3,10)] 표준 5-3현 옥타브 운지 선호
+    assert positions(assign_fingering(chord([48, 60]), E_STANDARD)) == [(5, 3), (3, 5)]
+    assert positions(assign_fingering(chord([53, 65]), E_STANDARD)) == [(5, 8), (3, 10)]
+
+
+def test_arpeggiated_chord_keeps_coherent_voicing() -> None:
+    # C5 아르페지오가 울리는 동안 (3,0)/(2,1) 분산 대신 표준 파워코드 [(5,3),(4,5),(3,5)] 유지
+    notes = [
+        QuantizedNote(
+            start=0.0, end=1.0, pitch=48, velocity=0.5, confidence=0.9, beat=0.0, duration=2.0
+        ),
+        QuantizedNote(
+            start=0.25, end=1.0, pitch=55, velocity=0.5, confidence=0.9, beat=0.5, duration=1.5
+        ),
+        QuantizedNote(
+            start=0.5, end=1.0, pitch=60, velocity=0.5, confidence=0.9, beat=1.0, duration=1.0
+        ),
+    ]
+
+    result = assign_fingering(notes, E_STANDARD)
+
+    assert positions(result) == [(5, 3), (4, 5), (3, 5)]
+
+
+def test_ninth_and_slash_chords_prefer_standard_voicings() -> None:
+    # C9 펑크 보이싱 및 D/F# 분수코드 표준 운지 선호
+    c9 = assign_fingering(chord([48, 52, 58, 62]), E_STANDARD)
+    assert positions(c9) == [(5, 3), (4, 2), (3, 3), (2, 3)]
+
+    d_over_f_sharp = assign_fingering(chord([42, 50, 57, 62, 66]), E_STANDARD)
+    assert positions(d_over_f_sharp) == [(6, 2), (4, 0), (3, 2), (2, 3), (1, 2)]

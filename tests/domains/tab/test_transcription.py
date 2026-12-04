@@ -4,6 +4,7 @@ import pytest
 
 from app.core.config import Settings
 from app.domains.tab.pipeline import transcription
+from app.domains.tab.pipeline.chords import ChordSpan, ChordTimeline
 from app.domains.tab.pipeline.transcription import RawNote, model_path, postprocess
 from app.domains.tab.schemas import PlayingCondition
 
@@ -18,6 +19,8 @@ def raw(
     confidence: float = 0.9,
     bend: tuple[float, ...] = (),
     onset_confidence: float = 1.0,
+    energy_db: float | None = None,
+    rel_energy_db: float | None = None,
 ) -> RawNote:
     return RawNote(
         start=start,
@@ -27,6 +30,8 @@ def raw(
         confidence=confidence,
         bend=bend,
         onset_confidence=onset_confidence,
+        energy_db=energy_db,
+        rel_energy_db=rel_energy_db,
     )
 
 
@@ -169,6 +174,54 @@ def test_output_is_sorted_by_start() -> None:
     notes = postprocess([raw(70, 1.0, 1.5), raw(60, 0.0, 0.5)], E_STANDARD, SETTINGS)
 
     assert [note.start for note in notes] == [0.0, 1.0]
+
+
+def test_energy_gate_drops_silent_and_bleed_notes() -> None:
+    notes = postprocess(
+        [
+            raw(64, 0.0, 0.5, 0.85, onset_confidence=0.8, energy_db=-46.0, rel_energy_db=-6.0),
+            raw(65, 0.6, 1.1, 0.85, onset_confidence=0.8, energy_db=-36.0, rel_energy_db=-15.0),
+            raw(67, 1.2, 1.7, 0.35, onset_confidence=0.8, energy_db=-30.0, rel_energy_db=-11.0),
+            raw(69, 1.8, 2.3, 0.80, onset_confidence=0.35, energy_db=-30.0, rel_energy_db=-11.0),
+            raw(71, 2.4, 2.9, 0.80, onset_confidence=0.80, energy_db=-30.0, rel_energy_db=-11.0),
+            raw(72, 3.0, 3.5, 0.55, onset_confidence=0.60, energy_db=-24.0, rel_energy_db=-4.0),
+        ],
+        E_STANDARD,
+        SETTINGS,
+    )
+
+    assert [note.pitch for note in notes] == [71, 72]
+
+
+def test_out_of_chord_bleed_filter_respects_confidence_and_melody() -> None:
+    # C major (C=0, E=4, G=7)
+    high_conf_c = ChordSpan(0.0, 3.0, 0, "", frozenset({0, 4, 7}), 0.80)
+    low_conf_c = ChordSpan(3.0, 5.0, 0, "", frozenset({0, 4, 7}), 0.50)
+    timeline = ChordTimeline((high_conf_c, low_conf_c))
+
+    notes = postprocess(
+        [
+            # C 코드 구성음 -> 유지
+            raw(60, 0.1, 0.6, 0.32, onset_confidence=0.30, rel_energy_db=-10.0),
+            # 코드 외 저신뢰 -> 제거
+            raw(61, 0.8, 1.1, 0.35, onset_confidence=0.60, rel_energy_db=-5.0),
+            # 코드 외 약한 onset -> 제거
+            raw(66, 1.2, 1.5, 0.44, onset_confidence=0.40, rel_energy_db=-5.0),
+            # 긴 멜로디/텐션 -> 유지
+            raw(62, 1.6, 2.2, 0.44, onset_confidence=0.70, rel_energy_db=-3.0),
+            # 코드 확신 < 0.60 -> 필터 생략
+            raw(61, 3.2, 3.6, 0.35, onset_confidence=0.40, rel_energy_db=-5.0),
+        ],
+        E_STANDARD,
+        SETTINGS,
+        chord_timeline=timeline,
+    )
+
+    assert [(round(note.start, 1), note.pitch) for note in notes] == [
+        (0.1, 60),
+        (1.6, 62),
+        (3.2, 61),
+    ]
 
 
 def test_fine_tuned_weights_are_read_from_model_cache() -> None:
