@@ -43,6 +43,34 @@ def _get_public_s3() -> "S3Client":
     return _client(get_settings().s3_public_endpoint_url)
 
 
+def ensure_bucket_cors() -> None:
+    """CORS_ORIGINS 기준으로 버킷 CORS 규칙을 동기화한다 (브라우저 presigned fetch 허용)."""
+    s = get_settings()
+    origins = s.cors_origin_list
+    if not origins:
+        return
+    get_s3().put_bucket_cors(
+        Bucket=s.s3_bucket,
+        CORSConfiguration={
+            "CORSRules": [
+                {
+                    "AllowedOrigins": origins,
+                    "AllowedMethods": ["GET", "HEAD"],
+                    "AllowedHeaders": ["*"],
+                    "ExposeHeaders": [
+                        "ETag",
+                        "Content-Length",
+                        "Content-Type",
+                        "Accept-Ranges",
+                        "Content-Range",
+                    ],
+                    "MaxAgeSeconds": 3600,
+                }
+            ]
+        },
+    )
+
+
 def ensure_bucket() -> None:
     s3 = get_s3()
     bucket = get_settings().s3_bucket
@@ -50,6 +78,7 @@ def ensure_bucket() -> None:
         s3.head_bucket(Bucket=bucket)
     except ClientError:
         s3.create_bucket(Bucket=bucket)
+    ensure_bucket_cors()
 
 
 def download_file(key: str, path: str) -> None:
