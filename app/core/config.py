@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     app_env: str = "local"
     api_prefix: str = "/api/v1"
-    cors_origins: str = "http://localhost:3000"
+    cors_origins: str = "http://localhost:3000,http://localhost:5173"
     cookie_secure: bool = False
 
     workspace_max_storage_bytes: int = 500 * 1024 * 1024  # 500MB
