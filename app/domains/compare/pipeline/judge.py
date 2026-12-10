@@ -10,7 +10,7 @@ AI 라이브러리는 api·CI에 없으므로 함수 안에서 import한다.
 
 from bisect import bisect_left
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.core.config import Settings
@@ -431,32 +431,20 @@ def resolve_overlaps(regions: Sequence[Region]) -> list[Region]:
 
 
 def _subtract(region: Region, other: Region) -> list[Region]:
-    """region에서 other와 겹친 부분을 뺀 나머지 (0~2개)."""
+    """region에서 other와 겹친 부분을 뺀 나머지 (0~2개).
+
+    잘린 끝의 연주 시간은 맞닿은 other 경계 값으로 맞춘다. 두 경계 모두 같은 DTW 경로에서
+    나온 값이라 구역 안에서 빠르기가 바뀌어도 어긋나지 않는다. 직선 비율로 다시 계산하면 어긋난다.
+    """
     if other.end_ms <= region.start_ms or other.start_ms >= region.end_ms:
         return [region]
     parts = []
     if region.start_ms < other.start_ms:
-        parts.append(_slice(region, region.start_ms, other.start_ms))
+        parts.append(
+            replace(region, end_ms=other.start_ms, performance_end_ms=other.performance_start_ms)
+        )
     if other.end_ms < region.end_ms:
-        parts.append(_slice(region, other.end_ms, region.end_ms))
+        parts.append(
+            replace(region, start_ms=other.end_ms, performance_start_ms=other.performance_end_ms)
+        )
     return parts
-
-
-def _slice(region: Region, start_ms: int, end_ms: int) -> Region:
-    """기준 시간 일부만 남기고, 연주 시간은 같은 비율로 자른다."""
-    span = region.end_ms - region.start_ms
-    perf_span = region.performance_end_ms - region.performance_start_ms
-
-    def perf(ms: int) -> int:
-        if span <= 0:
-            return region.performance_start_ms
-        return round(region.performance_start_ms + perf_span * (ms - region.start_ms) / span)
-
-    return Region(
-        type=region.type,
-        start_ms=start_ms,
-        end_ms=end_ms,
-        performance_start_ms=perf(start_ms),
-        performance_end_ms=perf(end_ms),
-        reason=region.reason,
-    )
