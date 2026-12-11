@@ -283,6 +283,51 @@ def test_overlap_cuts_lower_priority_region() -> None:
     ]
 
 
+def test_cut_ends_take_neighbor_performance_times() -> None:
+    """구역 안에서 빠르기가 바뀌면 직선 비율로 자른 끝이 맞닿은 구역 경계와 어긋난다."""
+    timing = judge.Region("timing_difference", 1000, 2000, 1000, 3000)
+    missing = judge.Region("missing_note", 1200, 1400, 1700, 1900)  # 앞쪽이 빠르고 뒤쪽이 느리다
+
+    result = judge.resolve_overlaps([timing, missing])
+
+    assert [(r.type, r.performance_start_ms, r.performance_end_ms) for r in result] == [
+        ("timing_difference", 1000, 1700),
+        ("missing_note", 1700, 1900),
+        ("timing_difference", 1900, 3000),
+    ]
+
+
+def test_touching_regions_share_performance_time_when_tempo_varies() -> None:
+    """합친 타이밍 구역이 음 차이 구역에 잘려도 맞닿은 경계의 연주 시간이 같다 (QA-23)."""
+
+    def perf_ms(t: int) -> float:  # 1750~2100 ms는 빠르게, 2100~2450 ms는 느리게 가서 다시 만난다
+        if 1750 <= t <= 2100:
+            return 1750 + (t - 1750) * 1.2
+        if 2100 < t <= 2450:
+            return 2170 + (t - 2100) * 0.8
+        return t
+
+    path = [(t, round(perf_ms(t))) for t in range(0, 10_001, 23)]
+    ref = [note(1000 + i * 250, 60 + i) for i in range(8)]
+    perf = [note(round(perf_ms(n.start_ms)), n.pitch) for n in ref]
+    # 3번과 5번이 늦어 한 타이밍 구역으로 합쳐지고, 사이의 4번 음 차이가 그 구역을 자른다
+    perf[3] = note(perf[3].start_ms + 140, ref[3].pitch)
+    perf[4] = note(perf[4].start_ms, ref[4].pitch + 5)
+    perf[5] = note(perf[5].start_ms + 140, ref[5].pitch)
+    alignment = AlignmentResult(path=path, slope=1.0, is_slow=False)
+
+    regions = judge.judge(alignment, NotesResult(reference=ref, performance=perf), SETTINGS).regions
+
+    assert [r.type for r in regions] == [
+        "timing_difference",
+        "pitch_difference",
+        "timing_difference",
+    ]
+    for a, b in zip(regions, regions[1:], strict=False):
+        assert a.end_ms == b.start_ms
+        assert a.performance_end_ms == b.performance_start_ms
+
+
 def test_regions_never_overlap() -> None:
     perf = [note(n.start_ms + (130 if i % 2 else 0), n.pitch + (i == 3)) for i, n in enumerate(REF)]
     ref = [note(n.start_ms, n.pitch, confidence=0.2 if i == 4 else 0.9) for i, n in enumerate(REF)]
