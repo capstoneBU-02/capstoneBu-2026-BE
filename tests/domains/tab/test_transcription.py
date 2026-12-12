@@ -101,6 +101,22 @@ def test_repicked_note_touching_previous_one_is_not_merged() -> None:
     assert [(note.start, note.end) for note in notes] == [(0.0, 0.25), (0.25, 0.5), (0.5, 0.75)]
 
 
+def test_touching_notes_are_merged_when_split_is_off() -> None:
+    """비교 판정이 쓰는 방식. 틈이 있는 재피킹은 그대로 나눈다."""
+    notes = postprocess(
+        [
+            raw(62, 0.0, 0.25, 0.8, onset_confidence=0.8),
+            raw(62, 0.25, 0.5, 0.8, onset_confidence=0.75),
+            raw(62, 0.51, 0.75, 0.8, onset_confidence=0.75),
+        ],
+        E_STANDARD,
+        SETTINGS,
+        split_repicked=False,
+    )
+
+    assert [(note.start, note.end) for note in notes] == [(0.0, 0.5), (0.51, 0.75)]
+
+
 def test_touching_note_with_weak_onset_is_merged() -> None:
     notes = postprocess(
         [

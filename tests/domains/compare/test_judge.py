@@ -550,7 +550,7 @@ def test_transcribe_both_keeps_performance_onsets_and_drops_quiet_chroma(
 
     from app.domains.tab.pipeline import transcription
 
-    monkeypatch.setattr(transcription, "transcribe", lambda *_: [])
+    monkeypatch.setattr(transcription, "transcribe", lambda *_, **__: [])
     path = _write(tmp_path, "perf.wav", [60, 64, 67, 72], 0.5)
     signal, sr = soundfile.read(path)
     hiss = np.random.default_rng(0).normal(0, 0.0005, sr * 2)  # 약 -66 dBFS
@@ -564,3 +564,26 @@ def test_transcribe_both_keeps_performance_onsets_and_drops_quiet_chroma(
     assert heard(60, 500)  # 첫 음
     quiet_ms = len(signal) / sr * 1000 + 1000
     assert not any(heard(pitch, quiet_ms) for pitch in range(12))
+
+
+def test_transcribe_both_merges_touching_repicked_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """타브는 다시 친 음을 나누지만, 비교는 한쪽에서만 인식될 수 있어 합쳐서 본다."""
+    pytest.importorskip("librosa")
+    from app.domains.tab.pipeline import transcription
+    from app.domains.tab.schemas import PlayingCondition
+
+    repicked = [
+        transcription.RawNote(start=s, end=s + 0.5, pitch=60, velocity=0.8, confidence=0.8)
+        for s in (0.5, 1.0)  # _write는 0.5초 무음 뒤에 첫 음을 둔다
+    ]
+    monkeypatch.setattr(transcription, "_infer", lambda *_: repicked)
+    path = _write(tmp_path, "perf.wav", [60, 60], 0.5)
+
+    tab_notes = transcription.transcribe(path, PlayingCondition(), SETTINGS)
+    result = judge.transcribe_both(path, path, SETTINGS)
+
+    assert len(tab_notes) == 2
+    assert [n.pitch for n in result.reference] == [60]
+    assert [n.pitch for n in result.performance] == [60]

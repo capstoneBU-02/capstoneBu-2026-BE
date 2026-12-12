@@ -126,7 +126,11 @@ def fit_line(path: Sequence[tuple[int, int]]) -> tuple[float, float]:
 
 
 def transcribe_both(ref_path: str, perf_path: str, settings: Settings) -> NotesResult:
-    """양쪽 연주의 음을 Basic Pitch로 인식한다. 인식 음 수가 기준의 절반 미만이면 다시 녹음."""
+    """양쪽 연주의 음을 Basic Pitch로 인식한다. 인식 음 수가 기준의 절반 미만이면 다시 녹음.
+
+    틈 없이 다시 친 같은 음은 합쳐서 비교한다. 다시 친 음은 한쪽에서만 인식되는 일이 많아,
+    나누어 비교하면 맞게 친 연주도 빠진 음·음 차이로 잘못 잡힌다.
+    """
     from app.domains.tab.pipeline.transcription import transcribe
     from app.domains.tab.schemas import PlayingCondition
 
@@ -134,10 +138,12 @@ def transcribe_both(ref_path: str, perf_path: str, settings: Settings) -> NotesR
     ref_audio, perf_audio = _load(ref_path), _load(perf_path)
     ref_onsets, perf_onsets = _onsets_ms(ref_audio), _onsets_ms(perf_audio)
     reference = snap_to_onsets(
-        [_to_ms(n) for n in transcribe(ref_path, condition, settings)], ref_onsets
+        [_to_ms(n) for n in transcribe(ref_path, condition, settings, split_repicked=False)],
+        ref_onsets,
     )
     performance = snap_to_onsets(
-        [_to_ms(n) for n in transcribe(perf_path, condition, settings)], perf_onsets
+        [_to_ms(n) for n in transcribe(perf_path, condition, settings, split_repicked=False)],
+        perf_onsets,
     )
     reason = None
     if reference and len(performance) < len(reference) * settings.ai_compare_min_note_ratio:
