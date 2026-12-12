@@ -52,7 +52,10 @@ class RhythmResult:
 
 
 def quantize(notes: Sequence[Note], grid: BeatGrid) -> RhythmResult:
-    """음의 시작·길이를 16분음표 또는 박 단위 셋잇단 격자에 맞춘다. 입력 순서를 유지한다."""
+    """음의 시작·길이를 16분음표 또는 박 단위 셋잇단 격자에 맞춘다. 입력 순서를 유지한다.
+
+    같은 박에 맞춰진 같은 음높이는 먼저 친 음 하나만 남긴다.
+    """
     beats = list(grid.beats)
     if len(beats) < 2:
         raise RhythmError("박이 두 개 미만입니다")
@@ -60,7 +63,8 @@ def quantize(notes: Sequence[Note], grid: BeatGrid) -> RhythmResult:
     clustered_starts = _cluster_onsets(notes)
     origin = _origin(clustered_starts, grid, beats)
     raw_starts = [_position(start, beats) - origin for start in clustered_starts]
-    starts, triplet_beats = _snap_by_beat(raw_starts)
+    snapped_starts, triplet_beats = _snap_by_beat(raw_starts)
+    notes, starts = _merge_same_position(notes, snapped_starts)
 
     onsets_by_pitch: defaultdict[int, set[float]] = defaultdict(set)
     for note, start in zip(notes, starts, strict=True):
@@ -190,6 +194,25 @@ def _snap_by_beat(raw_starts: Sequence[float]) -> tuple[list[float], set[int]]:
             pos = _snap_triplet(raw_starts[i]) if is_triplet else _snap_sixteenth(raw_starts[i])
             snapped[i] = max(pos, 0.0)
     return snapped, triplet_beats
+
+
+def _merge_same_position(
+    notes: Sequence[Note], starts: Sequence[float]
+) -> tuple[list[Note], list[float]]:
+    """격자보다 빠르게 다시 친 같은 음이 한 박 위치에 겹치면 먼저 친 음만 남긴다.
+
+    겹친 채로 두면 같은 음이 화음처럼 서로 다른 줄에 놓인다. 끝은 겹친 음 중 가장 늦은 끝이다.
+    """
+    groups: defaultdict[tuple[float, int], list[int]] = defaultdict(list)
+    for i, (note, start) in enumerate(zip(notes, starts, strict=True)):
+        groups[(round(start, 6), note.pitch)].append(i)
+
+    ends = {
+        min(group, key=lambda i: notes[i].start): max(notes[i].end for i in group)
+        for group in groups.values()
+    }
+    kept = sorted(ends)
+    return [notes[i].model_copy(update={"end": ends[i]}) for i in kept], [starts[i] for i in kept]
 
 
 def _duration(

@@ -117,6 +117,29 @@ def test_input_order_and_fields_are_kept() -> None:
     assert result[0].confidence == 0.9
 
 
+def test_same_pitch_on_same_beat_is_kept_once() -> None:
+    # 120 BPM의 16분음표(0.125초)보다 빠르게 다시 친 음은 같은 박에 맞춰진다
+    result = quantize([note(0.0, 0.05), note(0.05, 1.0)], GRID).notes
+
+    assert [(n.start, n.end, n.beat, n.duration) for n in result] == [(0.0, 1.0, 0.0, 2.0)]
+
+
+def test_first_struck_note_is_kept_regardless_of_input_order() -> None:
+    result = quantize([note(0.05, 0.1), note(0.5, 1.0, 67), note(0.0, 0.05)], GRID).notes
+
+    assert [(n.pitch, n.start, n.end) for n in result] == [(67, 0.5, 1.0), (64, 0.0, 0.1)]
+
+
+def test_chord_keeps_other_pitches_when_one_is_repicked() -> None:
+    result = quantize([note(0.0, 0.5, 60), note(0.0, 0.05, 64), note(0.05, 0.5, 64)], GRID).notes
+
+    assert [(n.pitch, n.beat, n.duration) for n in result] == [(60, 0.0, 1.0), (64, 0.0, 1.0)]
+
+
+def test_repicked_note_on_next_grid_position_is_kept() -> None:
+    assert positions([note(0.0, 0.125), note(0.125, 0.25)]) == [(0.0, 0.25), (0.25, 0.25)]
+
+
 def test_estimate_beats_falls_back_to_librosa(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
