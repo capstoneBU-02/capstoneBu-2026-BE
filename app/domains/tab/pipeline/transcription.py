@@ -49,11 +49,26 @@ class RawNote:
     rel_energy_db: float | None = None
 
 
-def transcribe(audio_path: str, condition: PlayingCondition, settings: Settings) -> list[Note]:
-    """기타 음원에서 음을 찾는다. 음이 없으면 빈 목록이고, 실패 판정은 호출한 쪽이 한다."""
+def transcribe(
+    audio_path: str,
+    condition: PlayingCondition,
+    settings: Settings,
+    *,
+    split_repicked: bool = True,
+) -> list[Note]:
+    """기타 음원에서 음을 찾는다. 음이 없으면 빈 목록이고, 실패 판정은 호출한 쪽이 한다.
+
+    split_repicked가 False면 틈 없이 다시 친 같은 음을 하나로 합친다.
+    """
     raw_notes = _attach_audio_energy(_infer(audio_path, settings), audio_path, settings)
     chord_timeline = estimate_audio_chords(audio_path, settings)
-    return postprocess(raw_notes, condition, settings, chord_timeline=chord_timeline)
+    return postprocess(
+        raw_notes,
+        condition,
+        settings,
+        chord_timeline=chord_timeline,
+        split_repicked=split_repicked,
+    )
 
 
 def postprocess(
@@ -61,6 +76,8 @@ def postprocess(
     condition: PlayingCondition,
     settings: Settings,
     chord_timeline: ChordTimeline | None = None,
+    *,
+    split_repicked: bool = True,
 ) -> list[Note]:
     """음역·에너지 게이트, 짧은 끊김 합치기, 배음·유령음·코드 외 블리드 제거, 동시 음 제한."""
     open_pitches = [pitch_from_name(name) + condition.capo for name in condition.tuning]
@@ -69,7 +86,10 @@ def postprocess(
     in_range = [note for note in notes if lowest <= note.pitch <= highest]
     energized = _filter_by_energy(in_range, settings)
     merged = _merge_short_gaps(
-        energized, settings.ai_note_merge_gap_ms / 1000, settings.ai_onset_threshold
+        energized,
+        settings.ai_note_merge_gap_ms / 1000,
+        settings.ai_onset_threshold,
+        split_repicked,
     )
     cleaned = _drop_ghost_notes(_suppress_harmonics(merged, settings), settings)
     chord_filtered = _filter_out_of_chord_bleed(cleaned, chord_timeline, settings)
@@ -89,11 +109,13 @@ def postprocess(
 
 
 def _merge_short_gaps(
-    notes: Sequence[RawNote], max_gap: float, onset_threshold: float
+    notes: Sequence[RawNote], max_gap: float, onset_threshold: float, split_repicked: bool
 ) -> list[RawNote]:
     """같은 음높이가 max_gap초 이내로 끊겼다 이어지면 하나로 합친다.
 
-    단, 실제로 음이 끊긴 뒤 뚜렷한 재피킹(onset)이 관측된 경우는 별도 음으로 유지한다.
+    단, 앞 음이 끝난 뒤 뚜렷한 재피킹(onset)이 관측된 경우는 별도 음으로 유지한다.
+    모델은 다시 친 음을 틈 없이(앞 음의 끝 == 다음 음의 시작) 내므로, split_repicked면
+    맞닿은 경우도 별도 음으로 둔다.
     """
     merged: list[RawNote] = []
     for note in sorted(notes, key=lambda n: (n.pitch, n.start)):
@@ -102,7 +124,10 @@ def _merge_short_gaps(
             last is not None
             and last.pitch == note.pitch
             and note.start - last.end <= max_gap
-            and not (note.start > last.end and note.onset_confidence >= onset_threshold)
+            and not (
+                note.onset_confidence >= onset_threshold
+                and (note.start > last.end or (split_repicked and note.start == last.end))
+            )
         ):
             merged[-1] = _join(last, note)
         else:
