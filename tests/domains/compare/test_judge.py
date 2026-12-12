@@ -111,7 +111,7 @@ def test_notes_json_round_trip_and_old_format() -> None:
     """새 필드는 저장·복원되고, 예전 저장 결과(필드 없음)도 읽힌다."""
     from app.domains.compare.pipeline import contract
 
-    new = NotesResult(REF, REF, None, [[0.5] * 12], HOP_MS, [1000])
+    new = NotesResult(REF, REF, None, [[0.5] * 12], HOP_MS, [1000], [1010])
     assert contract.notes_from_json(contract.to_json(new)) == new
     old = b'{"reference": [], "performance": [], "rerecord_reason": null}'
     assert contract.notes_from_json(old) == NotesResult([], [])
@@ -124,6 +124,76 @@ def test_timing_still_caught_when_no_onset_explains_it() -> None:
     assert kinds(run_with(NotesResult(ref, list(REF)))) == [
         ("timing_difference", REF[3].start_ms + 130, None)
     ]
+
+
+def test_timing_uses_real_onset_before_late_performance_start() -> None:
+    """연주 음 인식 시작이 늦게 잡혀도, 실제 onset이 제때면 타이밍 차이가 아니다."""
+    perf = list(REF)
+    perf[3] = note(REF[3].start_ms + 130, REF[3].pitch)
+    notes = NotesResult(REF, perf, performance_onsets=[REF[3].start_ms])
+
+    assert run_with(notes).regions == []
+
+
+def test_late_note_is_caught_when_both_sides_have_onsets() -> None:
+    """양쪽에 onset이 모두 있어도 실제로 늦게 친 음은 타이밍 차이로 남는다."""
+    perf = list(REF)
+    perf[3] = note(REF[3].start_ms + 130, REF[3].pitch)
+    notes = NotesResult(
+        REF,
+        perf,
+        reference_onsets=[n.start_ms for n in REF],
+        performance_onsets=[n.start_ms for n in perf],
+    )
+
+    assert kinds(run_with(notes)) == [("timing_difference", REF[3].start_ms, None)]
+
+
+# ---- 전체 빠르기 직선 ----
+
+
+def test_silent_tail_does_not_shift_timing_line() -> None:
+    """소리가 끝난 뒤 무음 길이가 달라도 제때 친 음은 타이밍 차이가 아니다."""
+    sound_end = 5100
+    tail = [(sound_end + t, sound_end) for t in range(23, 2500, 23)]  # 연주가 먼저 끝난다
+    alignment = AlignmentResult(path=straight(end_ms=sound_end) + tail, slope=1.0, is_slow=False)
+
+    assert judge.judge(alignment, NotesResult(REF, list(REF)), SETTINGS).regions == []
+
+
+def test_few_matched_notes_use_alignment_line() -> None:
+    """짝지은 음이 적으면 늦은 음 하나가 직선을 끌고 가므로 정렬 경로의 직선을 쓴다."""
+    ref = REF[:4]
+    perf = [*ref[:3], note(ref[3].start_ms + 130, ref[3].pitch)]
+
+    assert kinds(run(ref, perf)) == [("timing_difference", ref[3].start_ms, None)]
+
+
+@pytest.mark.parametrize("gap", [250, 500, 1000])
+@pytest.mark.parametrize("late", [0, 3, 7])
+def test_fit_note_line_ignores_one_late_note(gap: int, late: int) -> None:
+    """음이 최소 개수뿐이고 늦은 음이 맨 끝에 있어도 그 음만 직선에서 벗어난다."""
+    refs = [1000 + i * gap for i in range(judge.LINE_MIN_STARTS)]
+    pairs = [(t, round(t * 1.2) + 50 + (130 if i == late else 0)) for i, t in enumerate(refs)]
+
+    line = judge.fit_note_line(pairs)
+
+    assert line is not None
+    off = [abs(y - (line[0] * x + line[1])) > SETTINGS.ai_compare_timing_ms for x, y in pairs]
+    assert [i for i, v in enumerate(off) if v] == [late]
+
+
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        [],
+        [(t, t) for t in range(1000, 4500, 500)],  # 시각이 7개뿐
+        [(t, t + d) for t in range(1000, 5000, 1000) for d in (0, 5, 10)],  # 화음 4개: 시각은 4개
+        [(t, t) for t in range(1000, 1900, 100)],  # 모두 1초 안에 몰려 있다
+    ],
+)
+def test_fit_note_line_needs_enough_spread_notes(pairs: list[tuple[int, int]]) -> None:
+    assert judge.fit_note_line(pairs) is None
 
 
 # ---- 입력 검사 ----
@@ -468,3 +538,29 @@ def test_align_asks_rerecord_for_short_performance(tmp_path: Path) -> None:
     result = judge.align(ref, short, SETTINGS)
 
     assert (result.rerecord_reason, result.path) == ("RERECORD_TOO_SHORT", [])
+
+
+def test_transcribe_both_keeps_performance_onsets_and_drops_quiet_chroma(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """연주 쪽 onset을 결과에 남기고, 거의 무음인 프레임은 어떤 음도 들린다고 하지 않는다."""
+    pytest.importorskip("librosa")
+    import numpy as np
+    import soundfile
+
+    from app.domains.tab.pipeline import transcription
+
+    monkeypatch.setattr(transcription, "transcribe", lambda *_: [])
+    path = _write(tmp_path, "perf.wav", [60, 64, 67, 72], 0.5)
+    signal, sr = soundfile.read(path)
+    hiss = np.random.default_rng(0).normal(0, 0.0005, sr * 2)  # 약 -66 dBFS
+    soundfile.write(path, np.concatenate([signal, hiss]), sr)
+
+    result = judge.transcribe_both(path, path, SETTINGS)
+
+    assert result.performance_onsets
+    assert result.performance_onsets == result.reference_onsets
+    heard = judge.Heard(result.performance_chroma, result.chroma_hop_ms)
+    assert heard(60, 500)  # 첫 음
+    quiet_ms = len(signal) / sr * 1000 + 1000
+    assert not any(heard(pitch, quiet_ms) for pitch in range(12))
