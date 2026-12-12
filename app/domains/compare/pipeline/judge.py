@@ -11,6 +11,7 @@ AI 라이브러리는 api·CI에 없으므로 함수 안에서 import한다.
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from statistics import median
 from typing import Any
 
 from app.core.config import Settings
@@ -81,12 +82,16 @@ def check_input(
 
 
 def _active_ratio(signal: Any, settings: Settings) -> float:
+    active = _active_frames(signal, settings)
+    return float(active.mean()) if active.size else 0.0
+
+
+def _active_frames(signal: Any, settings: Settings) -> Any:
+    """프레임별로 소리가 나는지 (RMS가 ai_silence_dbfs 초과)."""
     import librosa
-    import numpy as np
 
     rms = librosa.feature.rms(y=signal, hop_length=HOP)[0]
-    threshold = 10 ** (settings.ai_silence_dbfs / 20)
-    return float(np.mean(rms > threshold)) if rms.size else 0.0
+    return rms > 10 ** (settings.ai_silence_dbfs / 20)
 
 
 def _features(signal: Any) -> Any:
@@ -127,12 +132,12 @@ def transcribe_both(ref_path: str, perf_path: str, settings: Settings) -> NotesR
 
     condition = PlayingCondition()
     ref_audio, perf_audio = _load(ref_path), _load(perf_path)
-    ref_onsets = _onsets_ms(ref_audio)
+    ref_onsets, perf_onsets = _onsets_ms(ref_audio), _onsets_ms(perf_audio)
     reference = snap_to_onsets(
         [_to_ms(n) for n in transcribe(ref_path, condition, settings)], ref_onsets
     )
     performance = snap_to_onsets(
-        [_to_ms(n) for n in transcribe(perf_path, condition, settings)], _onsets_ms(perf_audio)
+        [_to_ms(n) for n in transcribe(perf_path, condition, settings)], perf_onsets
     )
     reason = None
     if reference and len(performance) < len(reference) * settings.ai_compare_min_note_ratio:
@@ -141,9 +146,10 @@ def transcribe_both(ref_path: str, perf_path: str, settings: Settings) -> NotesR
         reference=reference,
         performance=performance,
         rerecord_reason=reason,
-        performance_chroma=_chroma(perf_audio),
+        performance_chroma=_chroma(perf_audio, settings),
         chroma_hop_ms=HOP / SAMPLE_RATE * 1000,
         reference_onsets=ref_onsets,
+        performance_onsets=perf_onsets,
     )
 
 
@@ -183,12 +189,20 @@ def _onsets_ms(signal: Any) -> list[int]:
     return [round(t * 1000) for t in times]
 
 
-def _chroma(signal: Any) -> list[list[float]]:
-    """프레임별 12음 에너지 (프레임 최댓값=1). 프레임 × 12."""
+def _chroma(signal: Any, settings: Settings) -> list[list[float]]:
+    """프레임별 12음 에너지 (프레임 최댓값=1). 프레임 × 12.
+
+    프레임마다 최댓값으로 나누므로 거의 무음인 프레임도 잡음이 큰 값으로 나온다.
+    빠진 음이 들린다고 잘못 보지 않도록 그런 프레임은 모두 0으로 둔다.
+    """
     import librosa
 
     chroma = librosa.feature.chroma_cqt(y=signal, sr=SAMPLE_RATE, hop_length=HOP)
-    return [[round(float(v), 2) for v in frame] for frame in chroma.T]
+    active = _active_frames(signal, settings)
+    return [
+        [round(float(v), 2) if on else 0.0 for v in frame]
+        for frame, on in zip(chroma.T, active, strict=True)
+    ]
 
 
 def _to_ms(note: TabNote) -> Note:
@@ -250,7 +264,8 @@ def judge(alignment: AlignmentResult, notes: NotesResult, settings: Settings) ->
         return JudgeResult(not_comparable_reason=TEMPO_OUT_OF_RANGE)
 
     mapping = _PathMap(alignment.path)
-    slope, intercept = fit_line(alignment.path)
+    pairs = _pair_starts(ref_notes, notes.performance, mapping, settings.ai_compare_match_window_ms)
+    line = fit_note_line(pairs) or fit_line(alignment.path)
     heard = Heard(notes.performance_chroma, notes.chroma_hop_ms)
     issues: list[_Issue] = []
     matched = 0
@@ -259,10 +274,11 @@ def judge(alignment: AlignmentResult, notes: NotesResult, settings: Settings) ->
             ref,
             notes.performance,
             mapping,
-            (slope, intercept),
+            line,
             settings,
             heard,
             notes.reference_onsets,
+            notes.performance_onsets,
         )
         matched += found
         if issue is not None:
@@ -278,6 +294,44 @@ def reference_unreliable(ref_notes: Sequence[Note], settings: Settings) -> bool:
     """기준 음 자체를 믿기 어려운지. 타브의 LOW_CONFIDENCE_NOTES와 같은 기준이다."""
     low = sum(n.confidence < settings.ai_low_confidence for n in ref_notes)
     return low / len(ref_notes) >= settings.ai_compare_max_low_confidence_ratio
+
+
+LINE_MIN_STARTS = 8  # 이보다 적으면 늦은 음 하나가 직선을 끌고 가 자기 차이를 가린다
+LINE_MIN_GAP_MS = 1000  # 가까운 음끼리는 작은 시작 오차도 기울기를 크게 바꾸므로 뺀다
+
+
+def _pair_starts(
+    ref_notes: Sequence[Note], performance: Sequence[Note], mapping: _PathMap, window_ms: int
+) -> list[tuple[int, int]]:
+    """기준 음의 시작과, 정렬한 위치에서 가장 가까운 같은 연주 음의 시작을 짝짓는다."""
+    pairs = []
+    for ref in ref_notes:
+        target = mapping(ref.start_ms)
+        starts = [p.start_ms for p in performance if same_note(p.pitch, ref.pitch)]
+        nearest = min(starts, key=lambda s: abs(s - target), default=None)
+        if nearest is not None and abs(nearest - target) <= window_ms:
+            pairs.append((ref.start_ms, nearest))
+    return pairs
+
+
+def fit_note_line(pairs: Sequence[tuple[int, int]]) -> tuple[float, float] | None:
+    """짝지은 음의 시작끼리 이은 직선 (Theil–Sen: 기울기들의 중앙값). 짝이 부족하면 None.
+
+    DTW 경로 전체에 그은 직선은 소리가 끝난 뒤의 무음까지 따라가 100ms 넘게 벌어질 수 있다.
+    중앙값이라 잘못 친 음 몇 개에는 흔들리지 않는다.
+    """
+    if len({x for x, _ in pairs}) < LINE_MIN_STARTS:
+        return None
+    slopes = [
+        (y1 - y0) / (x1 - x0)
+        for i, (x0, y0) in enumerate(pairs)
+        for x1, y1 in pairs[i + 1 :]
+        if x1 - x0 >= LINE_MIN_GAP_MS
+    ]
+    if not slopes:
+        return None
+    slope = median(slopes)
+    return slope, median(y - slope * x for x, y in pairs)
 
 
 HEARD_LEVEL = 0.6  # 그 음의 크로마가 프레임 최댓값의 이 비율 이상이면 "들린다"
@@ -315,6 +369,13 @@ def same_note(a: int, b: int) -> bool:
     return abs(a - b) in OCTAVE_SHIFTS
 
 
+def _start_candidates(n: Note, onsets_ms: Sequence[int]) -> list[int]:
+    """음의 시작 후보: 인식한 시작 + 바로 앞의 실제 onset (인식이 시작을 늦게 잡는 경우)."""
+    return [n.start_ms] + [
+        o for o in onsets_ms if n.start_ms - SNAP_BEFORE_MS <= o <= n.start_ms + SNAP_AFTER_MS
+    ]
+
+
 def _judge_note(
     ref: Note,
     performance: Sequence[Note],
@@ -323,14 +384,12 @@ def _judge_note(
     settings: Settings,
     heard: Heard | None = None,
     ref_onsets: Sequence[int] = (),
+    perf_onsets: Sequence[int] = (),
 ) -> tuple[_Issue | None, bool]:
     """기준 음 하나를 판정한다. (구간, 연주에서 짝을 찾았는지)"""
     mapped = mapping(ref.start_ms)
     perf_end = round(mapping(ref.end_ms))
-    # 기준 음의 시작 후보: 인식한 시작 + 바로 앞의 실제 onset (인식이 시작을 늦게 잡는 경우)
-    starts = [ref.start_ms] + [
-        o for o in ref_onsets if ref.start_ms - SNAP_BEFORE_MS <= o <= ref.start_ms + SNAP_AFTER_MS
-    ]
+    starts = _start_candidates(ref, ref_onsets)
     targets = [mapping(s) for s in starts]
     window = settings.ai_compare_match_window_ms
     nearby = [p for p in performance if any(abs(p.start_ms - t) <= window for t in targets)]
@@ -363,9 +422,11 @@ def _judge_note(
         if min(ref.confidence, best.confidence) < settings.ai_low_confidence:
             return issue(RegionType.UNAVAILABLE, LOW_CONFIDENCE), True
         return issue(RegionType.PITCH_DIFFERENCE), True
-    # 전체 빠르기만 반영한 예상 위치와 비교한다. 후보 중 하나라도 맞으면 타이밍 차이가 아니다
+    # 전체 빠르기만 반영한 예상 위치와 비교한다. 양쪽 후보 중 한 쌍이라도 맞으면 차이가 아니다
     if all(
-        abs(best.start_ms - (line[0] * s + line[1])) > settings.ai_compare_timing_ms for s in starts
+        abs(played - (line[0] * s + line[1])) > settings.ai_compare_timing_ms
+        for s in starts
+        for played in _start_candidates(best, perf_onsets)
     ):
         return issue(RegionType.TIMING_DIFFERENCE), True
     return None, True
