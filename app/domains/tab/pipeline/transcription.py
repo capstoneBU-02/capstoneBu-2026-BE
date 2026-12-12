@@ -93,7 +93,8 @@ def _merge_short_gaps(
 ) -> list[RawNote]:
     """같은 음높이가 max_gap초 이내로 끊겼다 이어지면 하나로 합친다.
 
-    단, 실제로 음이 끊긴 뒤 뚜렷한 재피킹(onset)이 관측된 경우는 별도 음으로 유지한다.
+    단, 앞 음이 끝난 뒤 뚜렷한 재피킹(onset)이 관측된 경우는 별도 음으로 유지한다.
+    모델은 다시 친 음을 틈 없이(앞 음의 끝 == 다음 음의 시작) 내므로 맞닿은 경우도 포함한다.
     """
     merged: list[RawNote] = []
     for note in sorted(notes, key=lambda n: (n.pitch, n.start)):
@@ -102,7 +103,7 @@ def _merge_short_gaps(
             last is not None
             and last.pitch == note.pitch
             and note.start - last.end <= max_gap
-            and not (note.start > last.end and note.onset_confidence >= onset_threshold)
+            and not (note.start >= last.end and note.onset_confidence >= onset_threshold)
         ):
             merged[-1] = _join(last, note)
         else:
