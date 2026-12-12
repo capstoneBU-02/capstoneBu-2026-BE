@@ -77,6 +77,21 @@ def test_triplets_and_rests() -> None:
     assert any(n.find("rest") is not None for n in root.iter("note"))
 
 
+def test_triplet_followed_by_sustained_note_maps_all_frets() -> None:
+    notes = [
+        tab_note(64, 1, 0, 0.0, 1 / 3),
+        tab_note(67, 1, 3, 1 / 3, 1 / 3),
+        tab_note(69, 1, 5, 2 / 3, 1 / 3),
+        tab_note(55, 3, 0, 1.0, 2.0),
+        tab_note(64, 1, 0, 1.5, 0.5),
+    ]
+
+    notes_xml = pitched(build(notes))
+
+    assert len(notes_xml) == 5
+    assert [string_fret(n) for n in notes_xml[:3]] == [(1, 0), (1, 3), (1, 5)]
+
+
 def test_staff_details_tuning_and_tab_clef() -> None:
     root = build([tab_note(64, 1, 0, 0.0)])
 
