@@ -57,6 +57,36 @@ def test_strummed_chord_within_cluster_window_shares_beat() -> None:
     assert result == [(0.0, 2.0), (0.0, 2.0), (0.0, 2.0)]
 
 
+def test_slow_six_string_strum_chains_within_max_span() -> None:
+    # 6현 스트럼이 75ms에 걸쳐 인접 15ms 간격으로 들어와도 하나의 코드 박으로 묶인다
+    notes = [
+        note(0.000, 1.0, 43),
+        note(0.015, 1.0, 47),
+        note(0.030, 1.0, 50),
+        note(0.045, 1.0, 55),
+        note(0.060, 1.0, 59),
+        note(0.075, 1.0, 67),
+    ]
+    result = positions(notes)
+
+    assert all(beat == 0.0 for beat, _ in result)
+
+
+def test_systematic_phase_offset_is_aligned() -> None:
+    # 모든 음이 BeatGrid 대비 +25ms 밀려 있을 때 위상 정렬로 정박(0, 1, 2, 3)에 맞춰진다
+    shifted = [note(i * 0.5 + 0.025, i * 0.5 + 0.45, 64) for i in range(6)]
+    result = positions(shifted)
+
+    assert [beat for beat, _ in result] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+
+def test_overfired_every_beat_downbeat_does_not_flag_non_4_4() -> None:
+    # 매 박마다 다운비트가 찍혀 bpb=1이 나오면 비정상 값으로 간주해 None / non_4_4=False 처리
+    result = quantize([note(0.0, 0.5)], BeatGrid(beats=BEATS, downbeats=BEATS))
+
+    assert (result.beats_per_bar, result.non_4_4) == (None, False)
+
+
 def test_single_slightly_jittered_note_stays_on_sixteenth_grid() -> None:
     # 0.15s(=0.30 beat)는 1/3(0.333)에 살짝 가깝지만 박 내 단독 음이므로 16분으로 안정화된다
     result = positions([note(0.15, 0.35, 64), note(0.5, 1.0, 67)])
