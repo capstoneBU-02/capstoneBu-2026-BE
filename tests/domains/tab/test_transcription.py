@@ -143,6 +143,72 @@ def test_overlapping_same_pitch_is_merged() -> None:
     assert [(note.start, note.end) for note in notes] == [(0.0, 0.5)]
 
 
+def test_double_trigger_same_pitch_under_min_repick_ioi_is_merged() -> None:
+    notes = postprocess(
+        [
+            raw(64, 0.0, 0.04, 0.8, onset_confidence=0.8),
+            raw(64, 0.055, 0.40, 0.8, onset_confidence=0.85),
+        ],
+        E_STANDARD,
+        SETTINGS,
+    )
+
+    assert len(notes) == 1
+    assert (notes[0].start, notes[0].end) == (0.0, 0.40)
+
+
+def test_pitch_specific_energy_gate_drops_weak_high_bleed_over_loud_sustain() -> None:
+    notes = postprocess(
+        [
+            RawNote(
+                0.0,
+                0.9,
+                48,
+                0.7,
+                0.8,
+                onset_confidence=0.8,
+                energy_db=-18.0,
+                rel_energy_db=0.0,
+                pitch_rel_energy_db=-1.0,
+            ),
+            RawNote(
+                0.25,
+                0.35,
+                79,
+                0.4,
+                0.50,
+                onset_confidence=0.75,
+                energy_db=-23.0,
+                rel_energy_db=-5.0,
+                pitch_rel_energy_db=-17.5,
+            ),
+        ],
+        E_STANDARD,
+        SETTINGS,
+    )
+
+    assert [n.pitch for n in notes] == [48]
+
+
+def test_out_of_key_weak_short_semitone_ghost_is_dropped() -> None:
+    # C major key (C, D, E, F, G, A, B), no chord spans
+    c_major_key = ChordTimeline(
+        (), key_pitch_classes=frozenset({0, 2, 4, 5, 7, 9, 11}), key_confidence=0.82
+    )
+    notes = postprocess(
+        [
+            raw(60, 0.0, 0.5, 0.8, onset_confidence=0.8),
+            raw(61, 0.2, 0.32, 0.35, onset_confidence=0.50),  # C# weak & short -> drop
+            raw(61, 0.6, 1.0, 0.75, onset_confidence=0.85),  # C# strong passing note -> keep
+        ],
+        E_STANDARD,
+        SETTINGS,
+        chord_timeline=c_major_key,
+    )
+
+    assert [(round(n.start, 1), n.pitch) for n in notes] == [(0.0, 60), (0.6, 61)]
+
+
 def test_longer_gap_keeps_notes_apart() -> None:
     notes = postprocess([raw(64, 0.0, 0.5), raw(64, 0.6, 1.0)], E_STANDARD, SETTINGS)
 

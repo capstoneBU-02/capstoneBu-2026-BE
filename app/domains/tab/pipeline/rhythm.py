@@ -25,7 +25,14 @@ BEATS_PER_BAR = 4  # PoC 화면은 4/4로 표시한다
 SIXTEENTH = 0.25
 TRIPLET = 1 / 3  # 셋잇단 8분음표
 TOLERANCE = 1e-9
-STRUM_CLUSTER_SEC = 0.04  # 40ms 이내 다른 음높이의 미세 시차는 같은 스트럼/화음으로 묶는다
+STRUM_CLUSTER_SEC = 0.04  # 인접 음이 40ms 이내로 이어지면 같은 스트럼/화음으로 묶는다
+STRUM_MAX_SPAN_SEC = 0.085  # 6현 전체 스트럼 폭 상한 (85ms)
+PHASE_ALIGN_MIN_NOTES = 4  # 위상 미세 정렬에 필요한 최소 음표 수
+PHASE_ALIGN_MAX_SHIFT_SEC = 0.035  # BeatGrid-Onset 간 최대 위상 보정 폭 (±35ms)
+PHASE_ALIGN_STEP_SEC = 0.005
+PHASE_ALIGN_MIN_GAIN = 0.004  # 평균 16분 오차가 최소 이만큼 줄 때만 시프트 적용
+HALF_TIME_MAX_IBI_SEC = 0.85  # 70.6 BPM 미만이면 반박(half-time) 오추정 여부 점검
+DOUBLE_TIME_MIN_IBI_SEC = 0.33  # 181.8 BPM 초과면 2배속(double-time) 오추정 여부 점검
 TRIPLET_MULTI_MARGIN = 0.02  # 2음 이상일 때 셋잇단이 16분보다 최소 이만큼 더 잘 맞아야 채택
 TRIPLET_SINGLE_MAX_ERR = 0.04  # 1음일 때는 셋잇단 오차가 이 이하이고
 TRIPLET_SINGLE_MARGIN = 0.04  # 16분보다 이만큼 이상 가깝지 않으면 16분 유지
@@ -56,13 +63,16 @@ def quantize(notes: Sequence[Note], grid: BeatGrid) -> RhythmResult:
 
     같은 박에 맞춰진 같은 음높이는 먼저 친 음 하나만 남긴다.
     """
-    beats = list(grid.beats)
-    if len(beats) < 2:
+    if len(grid.beats) < 2:
         raise RhythmError("박이 두 개 미만입니다")
 
     clustered_starts = _cluster_onsets(notes)
-    origin = _origin(clustered_starts, grid, beats)
-    raw_starts = [_position(start, beats) - origin for start in clustered_starts]
+    grid = _normalize_tempo_octave(clustered_starts, grid)
+    beats = list(grid.beats)
+    phase_shift = _estimate_phase_shift(clustered_starts, beats)
+    aligned_starts = [max(s + phase_shift, 0.0) for s in clustered_starts]
+    origin = _origin(aligned_starts, grid, beats)
+    raw_starts = [_position(start, beats) - origin for start in aligned_starts]
     snapped_starts, triplet_beats = _snap_by_beat(raw_starts)
     notes, starts = _merge_same_position(notes, snapped_starts)
 
@@ -77,7 +87,7 @@ def quantize(notes: Sequence[Note], grid: BeatGrid) -> RhythmResult:
             beat=start,
             duration=_duration(
                 start,
-                _position(note.end, beats) - origin,
+                _position(max(note.end + phase_shift, 0.0), beats) - origin,
                 sorted_by_pitch[note.pitch],
                 triplet_beats,
             ),
@@ -94,8 +104,69 @@ def quantize(notes: Sequence[Note], grid: BeatGrid) -> RhythmResult:
     )
 
 
+def _normalize_tempo_octave(starts: Sequence[float], grid: BeatGrid) -> BeatGrid:
+    """명백한 반박(half-time)·2배속(double-time) 격자를 음표 밀도 기준으로 보정한다."""
+    beats = list(grid.beats)
+    if len(beats) < 4 or len(starts) < 6:
+        return grid
+    ibis = [b - a for a, b in zip(beats, beats[1:], strict=False) if b > a]
+    if not ibis:
+        return grid
+    median_ibi = statistics.median(ibis)
+    unique_starts = sorted(set(round(s, 3) for s in starts))
+    iois = [b - a for a, b in zip(unique_starts, unique_starts[1:], strict=False) if b - a > 0.03]
+    if not iois:
+        return grid
+    median_ioi = statistics.median(iois)
+
+    # 너무 느린 격자(<70.6 BPM)인데 음표가 32분 수준으로 촘촘하면 박을 2배로 세분화
+    if median_ibi > HALF_TIME_MAX_IBI_SEC and median_ioi < 0.28 * median_ibi:
+        subdivided: list[float] = []
+        for a, b in zip(beats, beats[1:], strict=False):
+            subdivided.append(a)
+            subdivided.append((a + b) * 0.5)
+        subdivided.append(beats[-1])
+        return BeatGrid(beats=tuple(subdivided), downbeats=grid.downbeats)
+
+    # 너무 빠른 격자(>181.8 BPM)인데 음표 간격이 2박 이상으로 성기면 박을 절반으로 축소
+    if median_ibi < DOUBLE_TIME_MIN_IBI_SEC and median_ioi > 1.8 * median_ibi:
+        halved = tuple(beats[::2])
+        if len(halved) >= 2:
+            return BeatGrid(beats=halved, downbeats=grid.downbeats)
+
+    return grid
+
+
+def _estimate_phase_shift(starts: Sequence[float], beats: Sequence[float]) -> float:
+    """음표 onset과 BeatGrid 사이의 미세 시스템 지연(±35ms)을 평균 16분 오차 최소화로 보정한다."""
+    if len(starts) < PHASE_ALIGN_MIN_NOTES or len(beats) < 2:
+        return 0.0
+
+    def _mean_err(shift: float) -> float:
+        total = 0.0
+        for s in starts:
+            p = _position(max(s + shift, 0.0), beats)
+            total += abs(p - _snap_sixteenth(p))
+        return total / len(starts)
+
+    base_err = _mean_err(0.0)
+    best_shift = 0.0
+    best_err = base_err
+    steps = round(PHASE_ALIGN_MAX_SHIFT_SEC / PHASE_ALIGN_STEP_SEC)
+    for k in range(-steps, steps + 1):
+        if k == 0:
+            continue
+        shift = k * PHASE_ALIGN_STEP_SEC
+        err = _mean_err(shift)
+        if err < best_err:
+            best_err = err
+            best_shift = shift
+
+    return best_shift if (base_err - best_err) >= PHASE_ALIGN_MIN_GAIN else 0.0
+
+
 def _cluster_onsets(notes: Sequence[Note]) -> list[float]:
-    """미세 시차(STRUM_CLUSTER_SEC 이내)로 시작하는 다른 음높이 화음을 같은 시작 시각으로 맞춘다."""
+    """미세 시차(인접 40ms, 전체 85ms)로 시작하는 다른 음높이 화음을 같은 시각으로 맞춘다."""
     if not notes:
         return []
     effective = [note.start for note in notes]
@@ -103,6 +174,7 @@ def _cluster_onsets(notes: Sequence[Note]) -> list[float]:
     cluster: list[int] = []
     cluster_pitches: set[int] = set()
     anchor_start = 0.0
+    last_start = 0.0
 
     def _flush() -> None:
         if len(cluster) > 1:
@@ -115,16 +187,19 @@ def _cluster_onsets(notes: Sequence[Note]) -> list[float]:
         note = notes[idx]
         if (
             cluster
-            and note.start - anchor_start <= STRUM_CLUSTER_SEC
+            and note.start - last_start <= STRUM_CLUSTER_SEC
+            and note.start - anchor_start <= STRUM_MAX_SPAN_SEC
             and note.pitch not in cluster_pitches
         ):
             cluster.append(idx)
             cluster_pitches.add(note.pitch)
+            last_start = note.start
         else:
             _flush()
             cluster = [idx]
             cluster_pitches = {note.pitch}
             anchor_start = note.start
+            last_start = note.start
     _flush()
     return effective
 
@@ -236,7 +311,8 @@ def _beats_per_bar(downbeats: Sequence[float], beats: Sequence[float]) -> int | 
         return None
     positions = [_position(time, beats) for time in downbeats]
     gaps = [round(b - a) for a, b in zip(positions, positions[1:], strict=False)]
-    return int(statistics.median(gaps))
+    bpb = int(statistics.median(gaps))
+    return bpb if bpb >= 2 else None
 
 
 def estimate_beats(
