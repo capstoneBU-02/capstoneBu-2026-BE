@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     s3_presigned_expires_seconds: int = 900
 
     # AI 파이프라인 (env: AI_*). 모델 이름·임계값은 코드에 하드코딩하지 않고 여기서 읽는다.
-    ai_config_version: str = "2026-12-04.3"  # 결과 재현용. 모델·임계값을 바꾸면 함께 올린다
+    ai_config_version: str = "2026-12-13.1"  # 결과 재현용. 모델·임계값을 바꾸면 함께 올린다
     ai_separation_model: str = "BS-Roformer-SW.ckpt"
     ai_separation_fallback: str = "htdemucs_6s"
     ai_transcription_weights: str = "icassp2022-onnx"  # basic-pitch. 미세조정 시 ft-YYYYMMDD
@@ -48,11 +48,15 @@ class Settings(BaseSettings):
     ai_harmonic_window_ms: float = 50.0  # 동시 배음(+12/+19/+24) 억제 시간 창
     ai_harmonic_confidence_ratio: float = 0.75  # 기음 대비 배음 신뢰도 비율 상한
     ai_input_peak_dbfs: float = -1.0  # 전사 입력 임시 피크 정규화 목표 (저장본 미수정)
+    ai_input_target_rms_dbfs: float = -16.0  # 전사 입력 활성 RMS 목표 (약한 피킹 보강)
     ai_input_norm_min_dbfs: float = -45.0  # 이 미만 무음/극저음 구간은 증폭 제외
     ai_input_norm_max_gain_db: float = 18.0  # 과도한 잡음 증폭 방지 게인 상한
+    ai_input_percussive_mix: float = 0.35  # HPSS 타악 성분 잔류 비율 (어택 보존 + 잡음 억제)
     ai_note_energy_abs_floor_dbfs: float = -45.0  # 이 미만 극저음 구간의 가짜 음표 제거
     ai_note_energy_min_rel_db: float = -14.0  # 활성 연주 P90 대비 이 미만 조용한 구간 제거
     ai_note_energy_soft_rel_db: float = -10.0  # 이 미만 구간에서 저신뢰·약한 onset 음표 제거
+    ai_note_pitch_min_rel_db: float = -16.0  # 해당 음높이 CQT 대역 에너지 상대 하한 (저음 위 고역 블리드 억제)
+    ai_note_min_repick_ioi_ms: float = 70.0  # 동일 음 물리적 최소 재피킹 간격 (초단기 이중 트리거 병합)
     ai_chord_min_confidence: float = 0.60  # 이 이상 확신된 코드 구간에서만 코드 외 블리드 억제
     ai_chord_filter_max_confidence: float = 0.48  # 약한 코드 외 잡음 억제 신뢰도 상한
     # 음 인식 후처리 (basic-pitch). 주파수 범위는 표준 튜닝 최저음 근처부터 1현 24프렛 근처까지

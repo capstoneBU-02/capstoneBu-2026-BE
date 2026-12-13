@@ -262,6 +262,16 @@ def test_arpeggiated_chord_keeps_coherent_voicing() -> None:
     assert positions(result) == [(5, 3), (4, 5), (3, 5)]
 
 
+def test_repeated_same_pitch_keeps_same_string() -> None:
+    # 1현 12프렛 직후 3현 10프렛(F4)을 두 번 연속 칠 때 줄이 바뀌지 않는다
+    notes = [make_note(76, beat=0.0), make_note(65, beat=0.25), make_note(65, beat=0.5)]
+
+    result = assign_fingering(notes, E_STANDARD)
+
+    assert result[1].string == result[2].string
+    assert result[1].fret == result[2].fret
+
+
 def test_ninth_and_slash_chords_prefer_standard_voicings() -> None:
     # C9 펑크 보이싱 및 D/F# 분수코드 표준 운지 선호
     c9 = assign_fingering(chord([48, 52, 58, 62]), E_STANDARD)

@@ -58,11 +58,24 @@ class ChordSpan:
     confidence: float
 
 
+# Krumhansl-Schmuckler 장/단조 조성 프로파일 (C 기준, L2 정규화용)
+_MAJOR_KEY_PROFILE: tuple[float, ...] = (
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88
+)
+_MINOR_KEY_PROFILE: tuple[float, ...] = (
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17
+)
+_MAJOR_SCALE_INTERVALS: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+_MINOR_SCALE_INTERVALS: tuple[int, ...] = (0, 2, 3, 5, 7, 8, 10)
+
+
 @dataclass(frozen=True, slots=True)
 class ChordTimeline:
-    """시간 순으로 정렬된 코드 구간 목록."""
+    """시간 순으로 정렬된 코드 구간 목록과 곡 전체 추정 조성."""
 
     spans: tuple[ChordSpan, ...]
+    key_pitch_classes: frozenset[int] = frozenset()
+    key_confidence: float = 0.0
 
     def chord_at(self, time_sec: float) -> ChordSpan | None:
         """주어진 시각(초)에 해당하는 코드 구간을 돌려준다."""
@@ -477,7 +490,45 @@ def estimate_audio_chords(audio_path: str, settings: Settings) -> ChordTimeline:
         if supported < 2:
             path[t] = no_chord_idx
 
-    return _merge_chord_spans(path, scores, len(mono), no_chord_idx)
+    key_pcs, key_conf = _estimate_key_from_chroma(chroma, silent_mask, np)
+    timeline = _merge_chord_spans(path, scores, len(mono), no_chord_idx)
+    if not timeline.spans:
+        return ChordTimeline((), key_pitch_classes=key_pcs, key_confidence=key_conf)
+    return ChordTimeline(
+        timeline.spans, key_pitch_classes=key_pcs, key_confidence=key_conf
+    )
+
+
+def _estimate_key_from_chroma(
+    chroma: Any, silent_mask: Any, np: Any
+) -> tuple[frozenset[int], float]:
+    """활성 프레임 평균 크로마에서 Krumhansl-Schmuckler 상관계수로 조성을 추정한다."""
+    active_mask = ~silent_mask
+    if int(np.sum(active_mask)) < 4:
+        return frozenset(), 0.0
+    mean_c = np.mean(chroma[:, active_mask], axis=1).astype(np.float64)
+    max_c = float(np.max(mean_c))
+    if max_c <= 1e-8 or int(np.sum(mean_c >= 0.25 * max_c)) < 3:
+        return frozenset(), 0.0
+    if float(np.std(mean_c)) <= 1e-8:
+        return frozenset(), 0.0
+    mean_c = (mean_c - np.mean(mean_c)) / np.std(mean_c)
+
+    best_corr = -1.0
+    best_pcs: frozenset[int] = frozenset()
+    for base_profile, intervals in (
+        (_MAJOR_KEY_PROFILE, _MAJOR_SCALE_INTERVALS),
+        (_MINOR_KEY_PROFILE, _MINOR_SCALE_INTERVALS),
+    ):
+        prof = np.asarray(base_profile, dtype=np.float64)
+        prof = (prof - np.mean(prof)) / np.std(prof)
+        for root in range(12):
+            rotated = np.roll(prof, root)
+            corr = float(np.dot(mean_c, rotated) / 12.0)
+            if corr > best_corr:
+                best_corr = corr
+                best_pcs = frozenset((root + iv) % 12 for iv in intervals)
+    return best_pcs, max(best_corr, 0.0)
 
 
 def _smooth_chroma(chroma: Any, np: Any) -> Any:

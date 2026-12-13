@@ -26,12 +26,21 @@ HARMONIC_MIN_ONSET_CONF = 0.35
 BEND_NOISE_THRESHOLD = 0.5  # 반음 미만 일정 미세 편차는 벤딩에서 제외
 ENERGY_FRAME_SEC = 0.05
 ENERGY_HOP_SEC = 0.025
+LOCAL_ENERGY_WINDOW_SEC = 3.0
+LOCAL_ENERGY_MAX_DROP_DB = 12.0
+CQT_SR = 22050
+CQT_HOP = 512
+CQT_MIN_MIDI = 36  # C2
+CQT_N_BINS = 60  # C2..B6 (MIDI 36..95)
 NOTE_ENERGY_MIN_WINDOW_SEC = 0.06
 NOTE_ENERGY_MAX_WINDOW_SEC = 0.15
 CHORD_MELODY_MIN_DUR_SEC = 0.45
 CHORD_MELODY_MIN_CONF = 0.35
 CHORD_MELODY_MIN_ONSET = 0.55
 CHORD_WEAK_REL_DB = -8.0
+KEY_MIN_CONFIDENCE = 0.65
+KEY_GHOST_MAX_DUR_SEC = 0.20
+KEY_GHOST_MAX_ONSET = 0.65
 
 
 @dataclass(frozen=True)
@@ -47,12 +56,23 @@ class RawNote:
     onset_confidence: float = 1.0
     energy_db: float | None = None
     rel_energy_db: float | None = None
+    pitch_rel_energy_db: float | None = None
 
 
-def transcribe(audio_path: str, condition: PlayingCondition, settings: Settings) -> list[Note]:
+def transcribe(
+    audio_path: str,
+    condition: PlayingCondition,
+    settings: Settings,
+    *,
+    chord_audio_path: str | None = None,
+) -> list[Note]:
     """기타 음원에서 음을 찾는다. 음이 없으면 빈 목록이고, 실패 판정은 호출한 쪽이 한다."""
-    raw_notes = _attach_audio_energy(_infer(audio_path, settings), audio_path, settings)
-    chord_timeline = estimate_audio_chords(audio_path, settings)
+    open_pitches = [pitch_from_name(name) + condition.capo for name in condition.tuning]
+    lowest_hz = 440.0 * (2.0 ** ((min(open_pitches) - 69) / 12.0))
+    raw_notes = _attach_audio_energy(
+        _infer(audio_path, settings, lowest_hz=lowest_hz), audio_path, settings
+    )
+    chord_timeline = estimate_audio_chords(chord_audio_path or audio_path, settings)
     return postprocess(raw_notes, condition, settings, chord_timeline=chord_timeline)
 
 
@@ -62,14 +82,17 @@ def postprocess(
     settings: Settings,
     chord_timeline: ChordTimeline | None = None,
 ) -> list[Note]:
-    """음역·에너지 게이트, 짧은 끊김 합치기, 배음·유령음·코드 외 블리드 제거, 동시 음 제한."""
+    """음역·에너지 게이트, 짧은 끊김 합치기, 배음·유령음·코드/조성 외 블리드 제거, 동시 음 제한."""
     open_pitches = [pitch_from_name(name) + condition.capo for name in condition.tuning]
     lowest = min(open_pitches)
     highest = max(open_pitches) + settings.ai_tab_max_fret + 2
     in_range = [note for note in notes if lowest <= note.pitch <= highest]
     energized = _filter_by_energy(in_range, settings)
     merged = _merge_short_gaps(
-        energized, settings.ai_note_merge_gap_ms / 1000, settings.ai_onset_threshold
+        energized,
+        settings.ai_note_merge_gap_ms / 1000,
+        settings.ai_onset_threshold,
+        settings.ai_note_min_repick_ioi_ms / 1000,
     )
     cleaned = _drop_ghost_notes(_suppress_harmonics(merged, settings), settings)
     chord_filtered = _filter_out_of_chord_bleed(cleaned, chord_timeline, settings)
@@ -89,20 +112,30 @@ def postprocess(
 
 
 def _merge_short_gaps(
-    notes: Sequence[RawNote], max_gap: float, onset_threshold: float
+    notes: Sequence[RawNote],
+    max_gap: float,
+    onset_threshold: float,
+    min_repick_ioi: float = 0.07,
 ) -> list[RawNote]:
     """같은 음높이가 max_gap초 이내로 끊겼다 이어지면 하나로 합친다.
 
-    단, 실제로 음이 끊긴 뒤 뚜렷한 재피킹(onset)이 관측된 경우는 별도 음으로 유지한다.
+    실제로 음이 끊긴 뒤 물리적으로 가능한 간격(min_repick_ioi) 이상에서
+    뚜렷한 재피킹(onset)이 관측된 경우만 별도 음으로 유지한다.
     """
     merged: list[RawNote] = []
     for note in sorted(notes, key=lambda n: (n.pitch, n.start)):
         last = merged[-1] if merged else None
+        is_genuine_repick = (
+            last is not None
+            and note.start > last.end
+            and note.start - last.start >= min_repick_ioi
+            and note.onset_confidence >= onset_threshold
+        )
         if (
             last is not None
             and last.pitch == note.pitch
             and note.start - last.end <= max_gap
-            and not (note.start > last.end and note.onset_confidence >= onset_threshold)
+            and not is_genuine_repick
         ):
             merged[-1] = _join(last, note)
         else:
@@ -138,13 +171,15 @@ def _join(first: RawNote, second: RawNote) -> RawNote:
         onset_confidence=max(first.onset_confidence, second.onset_confidence),
         energy_db=_max_opt(first.energy_db, second.energy_db),
         rel_energy_db=_max_opt(first.rel_energy_db, second.rel_energy_db),
+        pitch_rel_energy_db=_max_opt(first.pitch_rel_energy_db, second.pitch_rel_energy_db),
     )
 
 
 def _attach_audio_energy(
     notes: Sequence[RawNote], audio_path: str, settings: Settings
 ) -> list[RawNote]:
-    """음표 시작 구간의 실제 오디오 RMS와 활성 연주 P90 대비 상대 dB를 기록한다."""
+    """음표 시작 구간의 로컬 RMS 상대 dB와 해당 pitch CQT 대역 상대 dB를 기록한다."""
+    import librosa
     import numpy as np
     import soundfile as sf
 
@@ -162,15 +197,55 @@ def _attach_audio_energy(
     sq = np.square(mono, dtype=np.float64)
     if len(sq) < frame_len:
         frame_rms = np.array([math.sqrt(float(np.mean(sq)))], dtype=np.float64)
+        frame_times = np.array([0.0], dtype=np.float64)
     else:
         csum = np.concatenate(([0.0], np.cumsum(sq)))
         starts = np.arange(0, len(sq) - frame_len + 1, hop)
         frame_rms = np.sqrt(np.maximum((csum[starts + frame_len] - csum[starts]) / frame_len, 0.0))
+        frame_times = (starts + frame_len * 0.5) / float(sr)
     frame_dbs = np.where(frame_rms > 1e-12, 20.0 * np.log10(np.maximum(frame_rms, 1e-12)), -120.0)
-    active_dbs = frame_dbs[frame_dbs >= settings.ai_silence_dbfs]
+    active_mask = frame_dbs >= settings.ai_silence_dbfs
+    active_dbs = frame_dbs[active_mask]
     if active_dbs.size == 0:
         return []
-    active_ref_db = float(np.percentile(active_dbs, 90))
+    global_ref_db = float(np.percentile(active_dbs, 90))
+    active_times = frame_times[active_mask]
+
+    # 해당 pitch 대역의 스펙트럼 에너지를 계산해 저음 지속음 위의 고역 블리드를 분리한다
+    cqt_db: Any = None
+    cqt_frame_times: Any = None
+    cqt_active_peaks: Any = None
+    cqt_active_times: Any = None
+    cqt_global_ref_db: float | None = None
+    mono_cqt = (
+        librosa.resample(mono, orig_sr=sr, target_sr=CQT_SR)
+        if sr != CQT_SR
+        else mono
+    )
+    if len(mono_cqt) >= CQT_HOP * 2:
+        # 반음당 3빈(33센트 해상도)으로 CQT를 계산해 미세 튜닝 편차에도 대역 에너지 손실을 막는다
+        cqt_mag = np.abs(
+            librosa.cqt(
+                y=mono_cqt,
+                sr=CQT_SR,
+                hop_length=CQT_HOP,
+                fmin=float(librosa.midi_to_hz(CQT_MIN_MIDI)) * (2.0 ** (-1.0 / 36.0)),
+                n_bins=CQT_N_BINS * 3,
+                bins_per_octave=36,
+            )
+        )
+        if cqt_mag.size > 0:
+            # 반음별 3개 서브빈 중 최댓값으로 반음 단위 스펙트럼 에너지를 요약한다
+            cqt_semi = cqt_mag.reshape(CQT_N_BINS, 3, -1).max(axis=1)
+            cqt_db = 20.0 * np.log10(np.maximum(cqt_semi, 1e-12))
+            cqt_peaks = np.max(cqt_db, axis=0)
+            cqt_frame_times = np.arange(cqt_db.shape[1], dtype=np.float64) * (CQT_HOP / CQT_SR)
+            cqt_max_peak = float(np.max(cqt_peaks))
+            cqt_active = cqt_peaks >= cqt_max_peak - 35.0
+            if np.any(cqt_active):
+                cqt_active_peaks = cqt_peaks[cqt_active]
+                cqt_active_times = cqt_frame_times[cqt_active]
+                cqt_global_ref_db = float(np.percentile(cqt_active_peaks, 90))
 
     attached: list[RawNote] = []
     for note in notes:
@@ -183,26 +258,76 @@ def _attach_audio_energy(
         seg = mono[start_idx:end_idx]
         note_rms = float(np.sqrt(np.mean(np.square(seg, dtype=np.float64)))) if seg.size else 0.0
         note_db = 20.0 * math.log10(note_rms) if note_rms > 1e-12 else -120.0
-        attached.append(replace(note, energy_db=note_db, rel_energy_db=note_db - active_ref_db))
+
+        # 로컬 윈도우(±3초) P90 기준으로 동적 구간(조용한 아르페지오 등) 보존
+        win_mask = np.abs(active_times - note.start) <= LOCAL_ENERGY_WINDOW_SEC
+        if np.any(win_mask):
+            local_p90 = float(np.percentile(active_dbs[win_mask], 90))
+            ref_db = max(local_p90, global_ref_db - LOCAL_ENERGY_MAX_DROP_DB)
+        else:
+            ref_db = global_ref_db
+
+        pitch_rel_db: float | None = None
+        if (
+            cqt_db is not None
+            and cqt_global_ref_db is not None
+            and CQT_MIN_MIDI <= note.pitch < CQT_MIN_MIDI + CQT_N_BINS
+        ):
+            bin_idx = note.pitch - CQT_MIN_MIDI
+            f0 = int(np.searchsorted(cqt_frame_times, note.start, side="left"))
+            f1 = int(np.searchsorted(cqt_frame_times, win_end, side="right"))
+            f0 = max(0, min(f0, cqt_db.shape[1] - 1))
+            f1 = max(f0 + 1, min(f1, cqt_db.shape[1]))
+            bin_slice = cqt_db[bin_idx, f0:f1]
+            note_bin_db = float(np.percentile(bin_slice, 75)) if bin_slice.size else -120.0
+            cqt_win = np.abs(cqt_active_times - note.start) <= LOCAL_ENERGY_WINDOW_SEC
+            if np.any(cqt_win):
+                local_cqt_ref = max(
+                    float(np.percentile(cqt_active_peaks[cqt_win], 90)),
+                    cqt_global_ref_db - LOCAL_ENERGY_MAX_DROP_DB,
+                )
+            else:
+                local_cqt_ref = cqt_global_ref_db
+            pitch_rel_db = note_bin_db - local_cqt_ref
+
+        attached.append(
+            replace(
+                note,
+                energy_db=note_db,
+                rel_energy_db=note_db - ref_db,
+                pitch_rel_energy_db=pitch_rel_db,
+            )
+        )
     return attached
 
 
 def _filter_by_energy(notes: Sequence[RawNote], settings: Settings) -> list[RawNote]:
-    """소리 없는 무음·잔류 블리드 구간의 가짜 음표를 실제 오디오 에너지로 걸러낸다."""
+    """소리 없는 무음·잔류 블리드 구간의 가짜 음표를 광대역·대역별 에너지로 걸러낸다."""
     kept: list[RawNote] = []
     for note in notes:
-        if note.energy_db is None or note.rel_energy_db is None:
-            kept.append(note)
-            continue
-        if note.energy_db < settings.ai_note_energy_abs_floor_dbfs:
-            continue
-        if note.rel_energy_db < settings.ai_note_energy_min_rel_db:
-            continue
-        if note.rel_energy_db < settings.ai_note_energy_soft_rel_db and (
-            note.confidence < settings.ai_low_confidence
-            or note.onset_confidence < settings.ai_onset_threshold
-        ):
-            continue
+        if note.energy_db is not None and note.rel_energy_db is not None:
+            if note.energy_db < settings.ai_note_energy_abs_floor_dbfs:
+                continue
+            if note.rel_energy_db < settings.ai_note_energy_min_rel_db:
+                continue
+            if note.rel_energy_db < settings.ai_note_energy_soft_rel_db and (
+                note.confidence < settings.ai_low_confidence
+                or note.onset_confidence < settings.ai_onset_threshold
+            ):
+                continue
+        if note.pitch_rel_energy_db is not None:
+            dur = note.end - note.start
+            # 길고 확신도 높은 지속음은 보호하고, 단발·저신뢰 대역 블리드만 제거한다
+            if note.pitch_rel_energy_db < settings.ai_note_pitch_min_rel_db and (
+                dur < 0.25 or note.confidence < 0.45
+            ):
+                continue
+            if (
+                note.pitch_rel_energy_db < settings.ai_note_pitch_min_rel_db + 4.0
+                and note.confidence < 0.55
+                and dur < 0.16
+            ):
+                continue
         kept.append(note)
     return kept
 
@@ -210,31 +335,44 @@ def _filter_by_energy(notes: Sequence[RawNote], settings: Settings) -> list[RawN
 def _filter_out_of_chord_bleed(
     notes: Sequence[RawNote], chord_timeline: ChordTimeline | None, settings: Settings
 ) -> list[RawNote]:
-    """확신된 코드 구간 밖의 약한 블리드·유령음만 선별적으로 억제한다."""
-    if chord_timeline is None or not chord_timeline.spans:
+    """확신된 코드·조성 구간 밖의 약한 블리드·유령음만 선별적으로 억제한다."""
+    if chord_timeline is None or (
+        not chord_timeline.spans and chord_timeline.key_confidence < KEY_MIN_CONFIDENCE
+    ):
         return list(notes)
     kept: list[RawNote] = []
     for note in notes:
         span = chord_timeline.chord_at(note.start)
-        if span is None or span.root < 0 or span.confidence < settings.ai_chord_min_confidence:
+        if span is not None and span.root >= 0 and span.confidence >= settings.ai_chord_min_confidence:
+            if (note.pitch % 12) in span.pitch_classes:
+                kept.append(note)
+                continue
+            dur = note.end - note.start
+            if (
+                dur >= CHORD_MELODY_MIN_DUR_SEC
+                and note.confidence >= CHORD_MELODY_MIN_CONF
+                and note.onset_confidence >= CHORD_MELODY_MIN_ONSET
+            ):
+                kept.append(note)
+                continue
+            if note.confidence < settings.ai_low_confidence:
+                continue
+            if note.confidence < settings.ai_chord_filter_max_confidence and (
+                note.onset_confidence < settings.ai_onset_threshold
+                or (note.rel_energy_db is not None and note.rel_energy_db < CHORD_WEAK_REL_DB)
+            ):
+                continue
             kept.append(note)
             continue
-        if (note.pitch % 12) in span.pitch_classes:
-            kept.append(note)
-            continue
-        dur = note.end - note.start
+
+        # 코드 미확정 구간에서도 조성이 확실하면 스케일 밖 약한 단발 반음 누수를 억제한다
         if (
-            dur >= CHORD_MELODY_MIN_DUR_SEC
-            and note.confidence >= CHORD_MELODY_MIN_CONF
-            and note.onset_confidence >= CHORD_MELODY_MIN_ONSET
-        ):
-            kept.append(note)
-            continue
-        if note.confidence < settings.ai_low_confidence:
-            continue
-        if note.confidence < settings.ai_chord_filter_max_confidence and (
-            note.onset_confidence < settings.ai_onset_threshold
-            or (note.rel_energy_db is not None and note.rel_energy_db < CHORD_WEAK_REL_DB)
+            chord_timeline.key_confidence >= KEY_MIN_CONFIDENCE
+            and chord_timeline.key_pitch_classes
+            and (note.pitch % 12) not in chord_timeline.key_pitch_classes
+            and note.confidence < settings.ai_low_confidence
+            and (note.end - note.start) < KEY_GHOST_MAX_DUR_SEC
+            and note.onset_confidence < KEY_GHOST_MAX_ONSET
         ):
             continue
         kept.append(note)
@@ -242,7 +380,7 @@ def _filter_out_of_chord_bleed(
 
 
 def _suppress_harmonics(notes: Sequence[RawNote], settings: Settings) -> list[RawNote]:
-    """동시 시작하는 기음의 옥타브/12도 위 약한 배음 스파이크를 억제한다."""
+    """동시 시작하거나 기음 지속 중 튀어오르는 옥타브/12도 위 약한 배음 스파이크를 억제한다."""
     window = settings.ai_harmonic_window_ms / 1000
     ratio = settings.ai_harmonic_confidence_ratio
     ordered = sorted(notes, key=lambda n: (n.start, n.pitch))
@@ -251,9 +389,14 @@ def _suppress_harmonics(notes: Sequence[RawNote], settings: Settings) -> list[Ra
         for j, low in enumerate(ordered):
             if i == j or j in removed:
                 continue
-            if abs(high.start - low.start) > window:
-                continue
             if high.pitch - low.pitch not in HARMONIC_INTERVALS:
+                continue
+            simultaneous = abs(high.start - low.start) <= window
+            during_sustain = (
+                low.start - window <= high.start <= low.end
+                and (high.pitch_rel_energy_db is None or high.pitch_rel_energy_db < -6.0)
+            )
+            if not (simultaneous or during_sustain):
                 continue
             if high.confidence >= low.confidence * ratio:
                 continue
@@ -335,40 +478,89 @@ def _load_model(path: str) -> Any:
     return Model(path)
 
 
-def _normalized_audio_path(audio_path: str, settings: Settings, tmp_dir: Path) -> str:
-    """전사 직전 임시 WAV의 피크를 목표 dBFS로 맞춘다 (원본 저장 파일은 수정하지 않음)."""
+def _normalized_audio_path(
+    audio_path: str,
+    settings: Settings,
+    tmp_dir: Path,
+    *,
+    lowest_hz: float | None = None,
+) -> str:
+    """전사 직전 임시 WAV에 하이패스·경량 HPSS·미세 튜닝 보정·활성 RMS 평탄화를 적용한다."""
+    import librosa
     import numpy as np
     import soundfile as sf
+    from scipy.signal import butter, sosfiltfilt
 
     data, sr = sf.read(audio_path, dtype="float32", always_2d=True)
     if data.size == 0:
         return audio_path
-    rms = float(np.sqrt(np.mean(np.square(data))))
+    mono = data.mean(axis=1).astype(np.float32)
+    rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64))))
     rms_db = 20.0 * math.log10(rms) if rms > 0 else -math.inf
-    peak = float(np.max(np.abs(data)))
+    peak = float(np.max(np.abs(mono)))
     if rms_db < settings.ai_input_norm_min_dbfs or peak <= 0.0:
         return audio_path
 
+    # 1. 최저 기타 음 아래의 저역 럼블/베이스 잔류 제거 (zero-phase로 onset 시프트 없음)
+    base_min_hz = lowest_hz if lowest_hz is not None else settings.ai_min_frequency_hz
+    cutoff_hz = max(45.0, min(base_min_hz * 0.85, sr * 0.45))
+    if len(mono) > 32:
+        sos = butter(2, cutoff_hz, btype="highpass", fs=sr, output="sos")
+        mono = sosfiltfilt(sos, mono).astype(np.float32)
+
+    # 2. 경량 HPSS로 드럼·피크 타악 블리드를 줄이되 기타 어택은 일부 유지한다
+    if len(mono) >= int(sr * 0.5) and 0.0 <= settings.ai_input_percussive_mix < 1.0:
+        harm, perc = librosa.effects.hpss(mono, margin=1.5)
+        mono = (harm + settings.ai_input_percussive_mix * perc).astype(np.float32)
+
+    # 3. 활성 프레임 P75 RMS 기반 레벨링 + 소프트 리미터로 약한 피킹/아르페지오 보존
+    frame_len = max(int(sr * ENERGY_FRAME_SEC), 1)
+    hop = max(int(sr * ENERGY_HOP_SEC), 1)
+    if len(mono) >= frame_len:
+        sq = np.square(mono, dtype=np.float64)
+        csum = np.concatenate(([0.0], np.cumsum(sq)))
+        starts = np.arange(0, len(sq) - frame_len + 1, hop)
+        frame_rms = np.sqrt(np.maximum((csum[starts + frame_len] - csum[starts]) / frame_len, 0.0))
+        frame_dbs = np.where(
+            frame_rms > 1e-12, 20.0 * np.log10(np.maximum(frame_rms, 1e-12)), -120.0
+        )
+        active = frame_rms[frame_dbs >= settings.ai_silence_dbfs]
+        ref_rms = float(np.percentile(active, 75)) if active.size else rms
+    else:
+        ref_rms = rms
+
+    target_rms = 10.0 ** (settings.ai_input_target_rms_dbfs / 20.0)
     target_peak = 10.0 ** (settings.ai_input_peak_dbfs / 20.0)
     max_gain = 10.0 ** (settings.ai_input_norm_max_gain_db / 20.0)
-    gain = min(target_peak / peak, max_gain)
-    if abs(gain - 1.0) <= 0.05:
-        return audio_path
+    gain = min(max(target_rms / max(ref_rms, 1e-6), 0.5), max_gain)
+    leveled = mono * gain
+
+    # 소프트 니 리미터: 0.7 * target_peak 이상만 부드럽게 압축해 피크 클리핑 방지
+    knee = target_peak * 0.7
+    headroom = target_peak - knee
+    abs_x = np.abs(leveled)
+    if float(np.max(abs_x)) > knee and headroom > 1e-6:
+        over = np.maximum(abs_x - knee, 0.0)
+        compressed = knee + headroom * np.tanh(over / headroom)
+        leveled = np.where(abs_x > knee, np.sign(leveled) * compressed, leveled)
 
     out_path = tmp_dir / "normalized.wav"
-    normalized = np.clip(data * gain, -1.0, 1.0)
-    sf.write(str(out_path), normalized, sr, subtype="FLOAT")
+    sf.write(str(out_path), np.clip(leveled, -1.0, 1.0).astype(np.float32), sr, subtype="FLOAT")
     return str(out_path)
 
 
-def _infer(audio_path: str, settings: Settings) -> list[RawNote]:
+def _infer(
+    audio_path: str, settings: Settings, *, lowest_hz: float | None = None
+) -> list[RawNote]:
     from basic_pitch.inference import predict
     from basic_pitch.note_creation import model_frames_to_time
 
     # 상한 주파수가 MIDI bin 경계에 걸려 E6 등 최고음이 누락되지 않도록 1반음 여유를 둔다
     max_freq = settings.ai_max_frequency_hz * (2.0 ** (1.0 / 12.0))
     with tempfile.TemporaryDirectory(prefix="bp-norm-") as tmp_dir:
-        infer_path = _normalized_audio_path(audio_path, settings, Path(tmp_dir))
+        infer_path = _normalized_audio_path(
+            audio_path, settings, Path(tmp_dir), lowest_hz=lowest_hz
+        )
         model_output, _, events = predict(
             infer_path,
             _load_model(str(model_path(settings))),

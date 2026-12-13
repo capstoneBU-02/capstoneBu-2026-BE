@@ -29,6 +29,7 @@ OPEN_CONTEXT_JUMP_PENALTY = 4.5
 FAST_UNPLAYABLE_JUMP_PENALTY = 50.0
 RINGING_STRING_CUT_PENALTY = 2.5
 RINGING_SPAN_PENALTY = 15.0
+SAME_PITCH_STRING_SWITCH_PENALTY = 1.2
 
 
 class _Position(NamedTuple):
@@ -58,6 +59,7 @@ class _PathEntry:
     cost: float
     hand: float | None  # 개방현만 치는 시점을 지나도 유지되는 마지막 손 위치
     active: tuple[_ActiveNote, ...]  # 현재 울리고 있는 줄별 음
+    prev_pitch_strings: tuple[tuple[int, int], ...]  # 직전 시점의 (pitch, string) 쌍
     previous: "_PathEntry | None"
 
 
@@ -220,6 +222,10 @@ def _best_path(
             cost=state.cost,
             hand=state.center,
             active=_next_active((), state.positions, group_notes[0], beats[0]),
+            prev_pitch_strings=tuple(
+                (pitch, pos.string)
+                for pos, (pitch, _) in zip(state.positions, group_notes[0], strict=True)
+            ),
             previous=None,
         )
         for state in state_lists[0]
@@ -308,7 +314,10 @@ def _extend(
     )
     hand = state.center if state.center is not None else best.hand
     active = _next_active(best.active, state.positions, notes_meta, beat)
-    return _PathEntry(state, cost, hand, active, best)
+    pitch_strings = tuple(
+        (pitch, pos.string) for pos, (pitch, _) in zip(state.positions, notes_meta, strict=True)
+    )
+    return _PathEntry(state, cost, hand, active, pitch_strings, best)
 
 
 def _transition_cost(
@@ -348,7 +357,14 @@ def _transition_cost(
         settings,
         use_chord_voicings=use_chord_voicings,
     )
-    return move_cost + weights["strskip"] * skipped + ring_cost
+    same_pitch_penalty = 0.0
+    if delta_beat <= SLOW_MOVE_BEATS and entry.prev_pitch_strings:
+        prev_map = dict(entry.prev_pitch_strings)
+        for pos, (pitch, _) in zip(state.positions, notes_meta, strict=True):
+            prev_string = prev_map.get(pitch)
+            if prev_string is not None and prev_string != pos.string:
+                same_pitch_penalty += SAME_PITCH_STRING_SWITCH_PENALTY
+    return move_cost + weights["strskip"] * skipped + ring_cost + same_pitch_penalty
 
 
 def _ringing_cost(
